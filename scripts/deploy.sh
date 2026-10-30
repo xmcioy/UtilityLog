@@ -47,57 +47,50 @@ NGINX_PORT="${UL_NGINX_PORT:-8089}"
 # 独立进程模式（launchd 不可用时）的 PID 记录文件
 PIDFILE="$APP_DIR/.auth_server.pid"
 
-# ---------- supervisord 托管（0.5.4，可选优先链路） ----------
-# 装了 supervisor（uv 3.14 环境或 PATH 里）就优先交给它托管 auth_server：
-#   supervisord 在跑        → supervisorctl restart，最干净
-#   配置在但 supervisord 没跑 → 先清场再拉起 supervisord，让它接管
-#   都没有                  → 走原来的 launchd → 独立进程链路
-# 注意：supervisord 托管后不要再注册 utility-auth 的 launchd plist（会抢 8099 端口）。
-SUPERVISOR_CONF="$APP_DIR/supervisord.conf"
-SUPERVISOR_SOCK="$APP_DIR/supervisor.sock"
-SUPERVISOR_SPLIST="$HOME/Library/LaunchAgents/com.$(id -un).utility-supervisor.plist"
+# ---------- supervisord 托管（0.5.5） ----------
+# 本机统一用中心化 supervisord 托管各服务（与 ShoppingLog 同一约定）：
+#   主配置 $HOME/myapp/supervisor/supervisord.conf，服务 ini 放 conf.d/*.ini，
+#   9001 Web 面板，supervisord 自身由 launchd（com.<user>.supervisord）开机自启。
+# deploy.sh 只负责：往 conf.d/ 写 utilitylog.ini + reread/update/restart，
+# 绝不另起第二个 supervisord 实例（否则两套托管抢 8099 端口）。
+# 没有中心化 supervisord 的机器 → 回退 launchd → 独立守护进程链路。
+SUP_CONF="${UL_SUPERVISOR_CONF:-$HOME/myapp/supervisor/supervisord.conf}"
+SUP_PROG="utilitylog"
 
-# 定位 supervisord 可执行文件（uv 统一环境优先，其次 PATH）
-find_supervisord() {
+# 找 supervisorctl：环境变量 > supervisor 自带的那个（uv 3.14） > PATH 上的
+find_supctl() {
   local p
-  p=$(ls "$HOME/.local/share/uv/python"/*/bin/supervisord 2>/dev/null | head -1 || true)
-  if [ -z "$p" ]; then
-    p=$(command -v supervisord 2>/dev/null || true)
-  fi
-  [ -n "$p" ] && printf '%s' "$p"
+  p=$(ls "$HOME/.local/share/uv/python"/*/bin/supervisorctl 2>/dev/null | head -1 || true)
+  [ -n "$p" ] || p=$(command -v supervisorctl 2>/dev/null || true)
+  [ -n "$p" ] && [ -x "$p" ] && printf '%s' "$p"
 }
 
-# supervisord 是否正在管理（sock 在且 supervisorctl 能应答）
-supervisor_running() {
-  [ -S "$SUPERVISOR_SOCK" ] || return 1
+sup() {
   local ctl
-  ctl="$(dirname "$(find_supervisord)")/supervisorctl"
-  [ -x "$ctl" ] || return 1
-  "$ctl" -c "$SUPERVISOR_CONF" status >/dev/null 2>&1
+  ctl=$(find_supctl) || return 1
+  "$ctl" -c "$SUP_CONF" "$@"
 }
 
-# 生成 supervisord 托管配置（幂等；路径全部指向运行目录，与 launchd plist 同一原则）
-write_supervisor_conf() {
-  local sup_py="/usr/bin/python3"   # 与 launchd / e2e 保持一致（该解释器带 pymysql）
-  cat > "$SUPERVISOR_CONF" <<EOF
-; UtilityLog supervisord 托管配置（deploy.sh 生成，改 deploy.sh 后重跑 upgrade 会刷新）
-[unix_http_server]
-file=$SUPERVISOR_SOCK
-chmod=0700
+# 中心化 supervisord 是否活着（能应答 pid 查询）
+supervisor_alive() {
+  [ -f "$SUP_CONF" ] || return 1
+  find_supctl >/dev/null 2>&1 || return 1
+  sup pid >/dev/null 2>&1   # pid 不带参数才是 supervisord 自身
+}
 
-[supervisord]
-logfile=$APP_DIR/supervisord.log
-pidfile=$APP_DIR/supervisord.pid
-nodaemon=false
+# 往 conf.d/ 写 utilitylog.ini（幂等；与 shoppinglog.ini 同一风格）
+write_supervisor_program() {
+  local ini_dir ini
+  ini_dir="$(dirname "$SUP_CONF")/conf.d"
+  mkdir -p "$ini_dir"
+  ini="$ini_dir/$SUP_PROG.ini"
+  cat > "$ini" <<EOF
+; UtilityLog auth_server（127.0.0.1:${AUTH_PORT}，nginx ${NGINX_PORT} 反代过来）
+; 数据/配置/图片: $APP_DIR ；源码: $REPO_DIR
+; 由 deploy.sh 生成（upgrade 幂等刷新）；手动: supervisorctl -c $SUP_CONF restart $SUP_PROG
 
-[rpcinterface:supervisor]
-supervisor.rpcinterface_factory=supervisor.rpcinterface:make_main_rpcinterface
-
-[supervisorctl]
-serverurl=unix://$SUPERVISOR_SOCK
-
-[program:utilitylog]
-command=$sup_py $APP_DIR/auth_server.py
+[program:$SUP_PROG]
+command=/usr/bin/python3 auth_server.py
 directory=$APP_DIR
 environment=UL_APP_DIR="$APP_DIR",UL_BACKEND="mysql",PYTHONUNBUFFERED="1"
 autostart=true
@@ -106,57 +99,14 @@ startsecs=3
 startretries=20
 stopsignal=TERM
 stopwaitsecs=15
-redirect_stderr=true
+stopasgroup=true
+killasgroup=true
 stdout_logfile=$APP_DIR/auth_server.log
-stdout_logfile_maxbytes=10MB
-stdout_logfile_backups=5
+stdout_logfile_maxbytes=50MB
+stdout_logfile_backups=3
+redirect_stderr=true
 EOF
-  log "已生成 supervisord 配置: $SUPERVISOR_CONF"
-}
-
-# 启动 supervisord 自身（daemonize 双 fork，天然脱离启动会话；幂等）
-start_supervisord() {
-  local sup_bin
-  sup_bin=$(find_supervisord)
-  if [ -z "$sup_bin" ]; then
-    warn "未找到 supervisord（~/.local/share/uv/python/*/bin 或 PATH），跳过 supervisord 链路"
-    return 1
-  fi
-  # 残留 sock 会让 supervisord 误以为已有实例在跑（"Another program is already listening"）
-  rm -f "$SUPERVISOR_SOCK"
-  "$sup_bin" -c "$SUPERVISOR_CONF" >> "$APP_DIR/supervisord.log" 2>&1 || true
-  sleep 2
-  supervisor_running
-}
-
-# supervisord 自身的开机自启 LaunchAgent（文件自动生成；注册需在本机终端执行）
-write_supervisor_plist() {
-  local sup_bin
-  sup_bin=$(find_supervisord)
-  [ -n "$sup_bin" ] || return 0   # 没装 supervisor 就不生成
-  cat > "$SUPERVISOR_SPLIST" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>com.$(id -un).utility-supervisor</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>$sup_bin</string>
-    <string>-c</string>
-    <string>$SUPERVISOR_CONF</string>
-  </array>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>$APP_DIR/supervisord.log</string>
-  <key>StandardErrorPath</key><string>$APP_DIR/supervisord.log</string>
-</dict>
-</plist>
-EOF
-  chmod 644 "$SUPERVISOR_SPLIST"
-  log "已生成 supervisord 自启 plist: $SUPERVISOR_SPLIST
-      注册（本机终端执行一次）：launchctl bootstrap gui/\$UID \"$SUPERVISOR_SPLIST\"
-      ⚠️ 注册它之后不要再注册 utility-auth 的 launchd plist（二选一，否则抢端口）"
+  log "已写入 supervisord 服务配置: $ini"
 }
 
 # 同步源码时排除的运行时产物 / 凭据 / 日志（升级必须保留）
@@ -364,7 +314,9 @@ write_plist() {
 </plist>
 EOF
   chmod 644 "$PLIST"
-  log "已生成 launchd plist: ${PLIST}（程序指向运行目录，实现程序/数据分离）"
+  log "已生成 launchd plist: ${PLIST}（程序指向运行目录，实现程序/数据分离）
+      ⚠️ 本机若已用中心化 supervisord 托管（~/myapp/supervisor），此 plist 无需注册，
+      注册了会与 supervisord 抢 ${AUTH_PORT} 端口（二选一）"
 }
 
 # 等待服务端口就绪（进程启动 + 绑定端口需要时间）
@@ -383,9 +335,8 @@ wait_ready() {
 # 停掉旧实例：supervisord 管理的 + launchd 管理的 + pidfile 记录的 + 仍占用端口的残留
 stop_service() {
   # supervisord 托管中 → 先让它停 program（直接 kill 会被 autorestart 复活）
-  if supervisor_running; then
-    "$(dirname "$(find_supervisord)")/supervisorctl" -c "$SUPERVISOR_CONF" \
-      stop utilitylog >/dev/null 2>&1 || true
+  if supervisor_alive && sup status "$SUP_PROG" >/dev/null 2>&1; then
+    sup stop "$SUP_PROG" >/dev/null 2>&1 || true
     sleep 1
   fi
 
@@ -434,36 +385,37 @@ start_standalone() {
 }
 
 restart_service() {
-  # ---- 0.5.4：supervisord 优先链路 ----
-  write_supervisor_conf
-
-  # ① supervisord 已在管理 → 直接交给它重启（rsync 已同步新代码，restart 即生效）
-  if supervisor_running; then
-    if "$(dirname "$(find_supervisord)")/supervisorctl" -c "$SUPERVISOR_CONF" \
-        restart utilitylog >/dev/null 2>&1 && wait_ready; then
-      log "服务已由 supervisord 重启并就绪（supervisorctl status 可查）"
-      return 0
+  # ---- 0.5.5：中心化 supervisord 优先链路（与 ShoppingLog 同一约定） ----
+  # rsync 已把新代码同步到运行目录，supervisorctl restart 即生效；
+  # 绝不在这里另起第二个 supervisord —— 它自己由 launchd 负责拉活。
+  if supervisor_alive; then
+    write_supervisor_program
+    if sup status "$SUP_PROG" >/dev/null 2>&1; then
+      if sup restart "$SUP_PROG" >/dev/null 2>&1 && wait_ready; then
+        log "服务已由 supervisord 重启并就绪（supervisorctl status $SUP_PROG 可查）"
+        return 0
+      fi
+      warn "supervisord restart 未就绪，尝试 start；仍失败则转 launchd / 独立进程"
+      sup start "$SUP_PROG" >/dev/null 2>&1 || true
+      if wait_ready; then
+        log "服务已由 supervisord 启动并就绪"
+        return 0
+      fi
+      sup stop "$SUP_PROG" >/dev/null 2>&1 || true
+    else
+      # 首次纳管：先放掉占着端口的旧进程，否则 program 绑不上端口会一直重试
+      stop_service
+      sup reread >/dev/null 2>&1 || true
+      sup update >/dev/null 2>&1 || true
+      if wait_ready; then
+        log "supervisord 已纳管 $SUP_PROG 并就绪（9001 面板可见）"
+        return 0
+      fi
+      warn "supervisord 纳管后端口未就绪，转 launchd / 独立进程"
+      sup stop "$SUP_PROG" >/dev/null 2>&1 || true
     fi
-    warn "supervisord restart 未就绪，尝试 start；仍失败则转 launchd / 独立进程"
-    "$(dirname "$(find_supervisord)")/supervisorctl" -c "$SUPERVISOR_CONF" \
-      start utilitylog >/dev/null 2>&1 || true
-    if wait_ready; then
-      log "服务已由 supervisord 启动并就绪"
-      return 0
-    fi
-    "$(dirname "$(find_supervisord)")/supervisorctl" -c "$SUPERVISOR_CONF" \
-      stop utilitylog >/dev/null 2>&1 || true
-  # ② supervisord 没跑但已装好 → 清场后拉起 supervisord，让它接管
-  #    （必须先停旧实例：8099 被占会让 supervisord 的 program 绑不上端口）
-  elif find_supervisord >/dev/null 2>&1; then
-    stop_service
-    if start_supervisord && wait_ready; then
-      write_supervisor_plist
-      log "supervisord 已启动并接管 utilitylog"
-      return 0
-    fi
-    warn "supervisord 链路未就绪，转 launchd / 独立进程"
-    stop_service
+  elif [ -f "$SUP_CONF" ]; then
+    warn "有 $SUP_CONF 但 supervisord 没在跑（应由 launchd 拉起），本次转 launchd / 独立进程"
   fi
 
   stop_service

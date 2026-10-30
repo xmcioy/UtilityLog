@@ -1,6 +1,6 @@
 # UtilityLog
 
-![Version](https://img.shields.io/badge/version-0.5.4-2563eb) ![License](https://img.shields.io/badge/license-MIT-green) ![Python](https://img.shields.io/badge/Python-3.9%2B-3776ab)
+![Version](https://img.shields.io/badge/version-0.5.5-2563eb) ![License](https://img.shields.io/badge/license-MIT-green) ![Python](https://img.shields.io/badge/Python-3.9%2B-3776ab)
 
 Self-hosted utility bill (water / electricity / gas) tracker for multiple households.
 Three ways to enter bills: **web upload with automatic PDF recognition**, manual entry, or an **AI skill (MCP)** — all into one private database with an ECharts dashboard.
@@ -151,10 +151,11 @@ bill tables. Web sync: `python3 scripts/sync_site.py` (the gateway exports
   (double fork + setsid, so it is not reaped when the launching session ends).
   To survive reboots, run **once in a real terminal**:
   ```bash
-  # Option A: supervisord (0.5.4 — if supervisor is installed, upgrade takes over
-  #           automatically and generates the plist)
-  launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.<user>.utility-supervisor.plist
-  supervisorctl -c ~/myapp/utilitylog/supervisord.conf status   # management CLI
+  # Option A: central supervisord (0.5.5, house convention, same as ShoppingLog)
+  #   supervisord itself autostarts via launchd (com.<user>.supervisord);
+  #   the program config lives at ~/myapp/supervisor/conf.d/utilitylog.ini
+  #   (written automatically by upgrade), visible in the 9001 web panel.
+  supervisorctl -c ~/myapp/supervisor/supervisord.conf status   # management CLI
   # ⚠️ Do NOT also register the Option A2 utility-auth plist (port conflict)
   # Option A2: launchd (starts at login, restarts on crash)
   launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.<user>.utility-auth.plist

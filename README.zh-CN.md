@@ -1,6 +1,6 @@
 # UtilityLog
 
-![Version](https://img.shields.io/badge/version-0.5.4-2563eb) ![License](https://img.shields.io/badge/license-MIT-green) ![Python](https://img.shields.io/badge/Python-3.9%2B-3776ab)
+![Version](https://img.shields.io/badge/version-0.5.5-2563eb) ![License](https://img.shields.io/badge/license-MIT-green) ![Python](https://img.shields.io/badge/Python-3.9%2B-3776ab)
 
 家庭水/电/燃气账单自托管记录系统（多家庭 · 多费种）。支持**网页上传账单自动识别**、手工录入、AI 技能（MCP）三种录入方式，统一存入私有数据库并可视化展示。
 
@@ -144,10 +144,12 @@ API Key 在网页「设置」页重置获得。录入契约见 [skill/SKILL.md](
   所以 `deploy.sh` 会改用**守护化后台进程**启动（双 fork + setsid，不会随启动它的
   会话一起被回收）。想让它重启机器后也自动起，在**本机终端**执行一次：
   ```bash
-  # 方案 A：supervisord（0.5.4，已装 supervisor 时 upgrade 自动接管 + 生成 plist）
-  launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.<用户名>.utility-supervisor.plist
-  supervisorctl -c ~/myapp/utilitylog/supervisord.conf status   # 管理入口
-  # ⚠️ 用了本方案就不要再执行方案 A2 的 utility-auth plist（二选一，抢端口）
+  # 方案 A：中心化 supervisord（0.5.5，本机约定，与 ShoppingLog 同一套）
+  #   supervisord 自身由 launchd（com.<用户名>.supervisord）开机自启，
+  #   服务配置在 ~/myapp/supervisor/conf.d/utilitylog.ini（upgrade 自动写入），
+  #   9001 面板 / supervisorctl 可见
+  supervisorctl -c ~/myapp/supervisor/supervisord.conf status   # 管理入口
+  # ⚠️ 本方案下不要再注册方案 A2 的 utility-auth plist（二选一，抢端口）
   # 方案 A2：launchd（开机自启 + 崩溃重启）
   launchctl bootstrap gui/$UID ~/Library/LaunchAgents/com.<用户名>.utility-auth.plist
   # 方案 B：cron 守护（服务挂了 2 分钟内自动拉起）

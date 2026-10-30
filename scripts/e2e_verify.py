@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-UtilityLog 端到端回归验证（0.5.4）
+UtilityLog 端到端回归验证（0.5.5）
 
 用途：每次 deploy.sh upgrade 之后执行，确认「升级后的程序真的可用」，而不只是端口在听。
 
@@ -302,7 +302,7 @@ def run_all():
         res = m.request("initialize", {
             "protocolVersion": "2024-11-05",
             "capabilities": {},
-            "clientInfo": {"name": "e2e_verify", "version": "0.5.4"}})
+            "clientInfo": {"name": "e2e_verify", "version": "0.5.5"}})
         ok = "result" in res and "serverInfo" in res.get("result", {})
         check("MCP initialize 握手", ok, res.get("result", {}).get("serverInfo", {}).get("name", ""))
 

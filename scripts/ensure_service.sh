@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# UtilityLog 服务守护（0.5.4）
+# UtilityLog 服务守护（0.5.5）
 #
 # 用途：launchd 注册不了的环境（SSH / CI / agent 会话没有 GUI 上下文），
 #       由 cron 每 2 分钟调用一次，发现服务没在听就拉起来。
@@ -24,53 +24,48 @@ APP_DIR="${UL_APP_DIR:-$HOME/myapp/utilitylog}"
 PORT="${UL_AUTH_PORT:-8099}"
 LOG="$APP_DIR/auth_server.log"
 PIDFILE="$APP_DIR/.auth_server.pid"
-SUPERVISOR_CONF="$APP_DIR/supervisord.conf"
-SUPERVISOR_SOCK="$APP_DIR/supervisor.sock"
+# 中心化 supervisord（与 ShoppingLog 同一约定：~/myapp/supervisor，服务 ini 在 conf.d/）
+SUP_CONF="${UL_SUPERVISOR_CONF:-$HOME/myapp/supervisor/supervisord.conf}"
+SUP_PROG="utilitylog"
 
-stamp() { date '+%Y-%m-%d %H:%M:%S'; }
-
-# 用 bash 内置的 /dev/tcp 探测，避免内嵌 python 的引号地狱（也少一次进程启动）
-port_up() {
-  (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null
-}
-
-# 定位 supervisord（uv 统一环境优先，其次 PATH）
-find_supervisord() {
+find_supctl() {
   local p
-  p=$(ls "$HOME/.local/share/uv/python"/*/bin/supervisord 2>/dev/null | head -1 || true)
-  [ -n "$p" ] || p=$(command -v supervisord 2>/dev/null || true)
+  p=$(ls "$HOME/.local/share/uv/python"/*/bin/supervisorctl 2>/dev/null | head -1 || true)
+  [ -n "$p" ] || p=$(command -v supervisorctl 2>/dev/null || true)
   printf '%s' "$p"
 }
 
-# supervisord 是否正在管理（sock 在且 supervisorctl 能应答）
-supervisor_running() {
-  [ -S "$SUPERVISOR_SOCK" ] || return 1
-  local ctl
-  ctl="$(dirname "$(find_supervisord)")/supervisorctl"
-  [ -x "$ctl" ] || return 1
-  "$ctl" -c "$SUPERVISOR_CONF" status >/dev/null 2>&1
+sup() { "$(find_supctl)" -c "$SUP_CONF" "$@"; }
+
+# 中心化 supervisord 是否活着（能应答 pid 查询）
+supervisor_alive() {
+  [ -f "$SUP_CONF" ] || return 1
+  [ -x "$(find_supctl)" ] || return 1
+  sup pid >/dev/null 2>&1   # pid 不带参数才是 supervisord 自身
 }
 
 # supervisord 在管 → 一切以它为准，watchdog 保持安静
-if supervisor_running; then
+if supervisor_alive; then
   exit 0
 fi
 
-# supervisord 挂了但配置还在 → 拉起 supervisord，让 program 随 autostart 回来
-if [ -f "$SUPERVISOR_CONF" ]; then
-  sup_bin=$(find_supervisord)
+# supervisord 挂了（配置在但无应答）：正常由 launchd（com.<user>.supervisord，
+# KeepAlive + ThrottleInterval 10s）负责拉起；这里兜底再试一次 —— 若 launchd
+# 已抢先复活，sock 会存在，本次启动会自己退出，不会产生第二个实例。
+if [ -f "$SUP_CONF" ]; then
+  sup_bin=$(ls "$HOME/.local/share/uv/python"/*/bin/supervisord 2>/dev/null | head -1 || true)
+  [ -n "$sup_bin" ] || sup_bin=$(command -v supervisord 2>/dev/null || true)
   if [ -n "$sup_bin" ]; then
-    echo "[watchdog $(stamp)] supervisord 未在运行，拉起 supervisord 接管" >> "$LOG"
-    rm -f "$SUPERVISOR_SOCK"
-    "$sup_bin" -c "$SUPERVISOR_CONF" >> "$APP_DIR/supervisord.log" 2>&1 || true
+    echo "[watchdog $(stamp)] supervisord 未应答，尝试兜底拉起（launchd 未接管时）" >> "$LOG"
+    "$sup_bin" -c "$SUP_CONF" >> "$APP_DIR/supervisord.log" 2>&1 || true
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-      if (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
-        echo "[watchdog $(stamp)] supervisord 已接管，服务恢复（端口 ${PORT}）" >> "$LOG"
+      if port_up; then
+        echo "[watchdog $(stamp)] supervisord 已恢复，服务就绪（端口 ${PORT}）" >> "$LOG"
         exit 0
       fi
       sleep 1
     done
-    echo "[watchdog $(stamp)] supervisord 拉起后服务仍未就绪，回退独立进程模式" >> "$LOG"
+    echo "[watchdog $(stamp)] supervisord 拉起后服务仍未就绪（若已注册 com.<user>.supervisord 请由 launchd 接管），回退独立进程模式" >> "$LOG"
   fi
 fi
 

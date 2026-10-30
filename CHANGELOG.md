@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.5] - 2026-10-31
+
+### 修复
+- **2026-10-31 00:45 · workbuddy** — 0.5.5 supervisord 接入纠偏：对齐本机中心化 supervisord 约定（~/myapp/supervisor + conf.d + 9001 面板），deploy 只写 conf.d/utilitylog.ini + reread/update/restart，不再另起第二个实例；修复 sup pid supervisord 永远 No such process 的误判（正确为不带参数的 pid）；删除重复的 utility-supervisor plist；e2e 55/55 双绿，服务已在 9001 面板可见（文件：scripts/deploy.sh scripts/ensure_service.sh scripts/utility.py scripts/mcp_server.py scripts/e2e_verify.py README.md README.zh-CN.md docs/API.md docs/DESIGN.md CHANGELOG.md）
+- **0.5.4 的 supervisord 接入方式纠偏**：0.5.4 另起了一个独立 supervisord 实例
+  （APP_DIR 自带 conf + 自启 plist），与机器上已有的**中心化 supervisord**
+  （`~/myapp/supervisor/`，conf.d 放服务 ini，9001 面板，launchd 开机自启，
+  与 ShoppingLog 同一约定）冲突，9001 面板看不到本服务。改为完全同一套约定：
+  - deploy.sh 往 `~/myapp/supervisor/conf.d/utilitylog.ini` 写服务配置
+    （幂等刷新），纳管走 `reread + update`，重启走 `supervisorctl restart`
+  - **绝不另起第二个 supervisord**；supervisord 自身的拉活交给它的 launchd
+  - `com.meria.utility-supervisor.plist` 已删除（重复托管）；watchdog 与
+    stop/restart 全链路改用中心 conf
+
+### 新增
+- 无中心化 supervisord 的机器自动回退 launchd → 独立守护进程链路（行为同 0.5.3）
+
 ## [0.5.4] - 2026-10-31
 
 ### 新增
