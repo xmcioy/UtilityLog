@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.5.4] - 2026-10-31
+
+### 新增
+- **2026-10-31 00:29 · workbuddy** — 0.5.4 supervisord 托管：deploy.sh 检测已装 supervisor 自动接管（supervisord→launchd→独立进程三级优先），upgrade 生成 supervisord.conf + 自启 plist；stop/restart/watchdog 全链路适配 supervisorctl；实测 kill 进程 4 秒内 autorestart、跨会话存活；e2e 55/55 双绿（文件：scripts/deploy.sh scripts/ensure_service.sh scripts/utility.py scripts/mcp_server.py scripts/deploy.py scripts/e2e_verify.py README.md README.zh-CN.md docs/API.md docs/DESIGN.md CHANGELOG.md）
+- **supervisord 托管支持（可选优先链路）**：已安装 supervisor（uv 3.14 环境或 PATH）
+  时，`deploy.sh upgrade` 自动生成运行目录 `supervisord.conf` 并让 supervisord
+  接管 auth_server —— 托管优先级变为 supervisord → launchd → 独立守护进程。
+  管理入口：`supervisorctl -c ~/myapp/utilitylog/supervisord.conf status/restart/tail`
+- `deploy.sh upgrade` 自动生成 supervisord 自启 LaunchAgent plist
+  （`~/Library/LaunchAgents/com.<用户名>.utility-supervisor.plist`），
+  注册命令见升级输出提示；**注册后不要再注册 utility-auth 的 launchd
+  plist（二选一，否则抢 8099 端口）**
+
+### 变更
+- `stop_service` / `restart_service` / `ensure_service.sh`（cron 守护）全部适配：
+  supervisord 在管时用 `supervisorctl stop/restart`（直接 kill 会被 autorestart
+  复活）；supervisord 本身挂了时 watchdog 优先拉起 supervisord 而不是直接拉
+  auth_server，避免双实例抢端口
+
 ## [0.5.3] - 2026-10-25
 
 ### 新增

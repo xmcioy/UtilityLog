@@ -47,6 +47,118 @@ NGINX_PORT="${UL_NGINX_PORT:-8089}"
 # 独立进程模式（launchd 不可用时）的 PID 记录文件
 PIDFILE="$APP_DIR/.auth_server.pid"
 
+# ---------- supervisord 托管（0.5.4，可选优先链路） ----------
+# 装了 supervisor（uv 3.14 环境或 PATH 里）就优先交给它托管 auth_server：
+#   supervisord 在跑        → supervisorctl restart，最干净
+#   配置在但 supervisord 没跑 → 先清场再拉起 supervisord，让它接管
+#   都没有                  → 走原来的 launchd → 独立进程链路
+# 注意：supervisord 托管后不要再注册 utility-auth 的 launchd plist（会抢 8099 端口）。
+SUPERVISOR_CONF="$APP_DIR/supervisord.conf"
+SUPERVISOR_SOCK="$APP_DIR/supervisor.sock"
+SUPERVISOR_SPLIST="$HOME/Library/LaunchAgents/com.$(id -un).utility-supervisor.plist"
+
+# 定位 supervisord 可执行文件（uv 统一环境优先，其次 PATH）
+find_supervisord() {
+  local p
+  p=$(ls "$HOME/.local/share/uv/python"/*/bin/supervisord 2>/dev/null | head -1 || true)
+  if [ -z "$p" ]; then
+    p=$(command -v supervisord 2>/dev/null || true)
+  fi
+  [ -n "$p" ] && printf '%s' "$p"
+}
+
+# supervisord 是否正在管理（sock 在且 supervisorctl 能应答）
+supervisor_running() {
+  [ -S "$SUPERVISOR_SOCK" ] || return 1
+  local ctl
+  ctl="$(dirname "$(find_supervisord)")/supervisorctl"
+  [ -x "$ctl" ] || return 1
+  "$ctl" -c "$SUPERVISOR_CONF" status >/dev/null 2>&1
+}
+
+# 生成 supervisord 托管配置（幂等；路径全部指向运行目录，与 launchd plist 同一原则）
+write_supervisor_conf() {
+  local sup_py="/usr/bin/python3"   # 与 launchd / e2e 保持一致（该解释器带 pymysql）
+  cat > "$SUPERVISOR_CONF" <<EOF
+; UtilityLog supervisord 托管配置（deploy.sh 生成，改 deploy.sh 后重跑 upgrade 会刷新）
+[unix_http_server]
+file=$SUPERVISOR_SOCK
+chmod=0700
+
+[supervisord]
+logfile=$APP_DIR/supervisord.log
+pidfile=$APP_DIR/supervisord.pid
+nodaemon=false
+
+[rpcinterface:supervisor]
+supervisor.rpcinterface_factory=supervisor.rpcinterface:make_main_rpcinterface
+
+[supervisorctl]
+serverurl=unix://$SUPERVISOR_SOCK
+
+[program:utilitylog]
+command=$sup_py $APP_DIR/auth_server.py
+directory=$APP_DIR
+environment=UL_APP_DIR="$APP_DIR",UL_BACKEND="mysql",PYTHONUNBUFFERED="1"
+autostart=true
+autorestart=true
+startsecs=3
+startretries=20
+stopsignal=TERM
+stopwaitsecs=15
+redirect_stderr=true
+stdout_logfile=$APP_DIR/auth_server.log
+stdout_logfile_maxbytes=10MB
+stdout_logfile_backups=5
+EOF
+  log "已生成 supervisord 配置: $SUPERVISOR_CONF"
+}
+
+# 启动 supervisord 自身（daemonize 双 fork，天然脱离启动会话；幂等）
+start_supervisord() {
+  local sup_bin
+  sup_bin=$(find_supervisord)
+  if [ -z "$sup_bin" ]; then
+    warn "未找到 supervisord（~/.local/share/uv/python/*/bin 或 PATH），跳过 supervisord 链路"
+    return 1
+  fi
+  # 残留 sock 会让 supervisord 误以为已有实例在跑（"Another program is already listening"）
+  rm -f "$SUPERVISOR_SOCK"
+  "$sup_bin" -c "$SUPERVISOR_CONF" >> "$APP_DIR/supervisord.log" 2>&1 || true
+  sleep 2
+  supervisor_running
+}
+
+# supervisord 自身的开机自启 LaunchAgent（文件自动生成；注册需在本机终端执行）
+write_supervisor_plist() {
+  local sup_bin
+  sup_bin=$(find_supervisord)
+  [ -n "$sup_bin" ] || return 0   # 没装 supervisor 就不生成
+  cat > "$SUPERVISOR_SPLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.$(id -un).utility-supervisor</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$sup_bin</string>
+    <string>-c</string>
+    <string>$SUPERVISOR_CONF</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$APP_DIR/supervisord.log</string>
+  <key>StandardErrorPath</key><string>$APP_DIR/supervisord.log</string>
+</dict>
+</plist>
+EOF
+  chmod 644 "$SUPERVISOR_SPLIST"
+  log "已生成 supervisord 自启 plist: $SUPERVISOR_SPLIST
+      注册（本机终端执行一次）：launchctl bootstrap gui/\$UID \"$SUPERVISOR_SPLIST\"
+      ⚠️ 注册它之后不要再注册 utility-auth 的 launchd plist（二选一，否则抢端口）"
+}
+
 # 同步源码时排除的运行时产物 / 凭据 / 日志（升级必须保留）
 # 原则：运行目录只放「程序副本 + 运行数据 + 凭据」，
 #       不放本机协作文件（AGENTS.md / .agent-sync/ / .workbuddy/）。
@@ -133,12 +245,16 @@ ensure_python_deps() {
 
 usage() {
   cat <<'EOF'
-UtilityLog deploy.sh 0.5.3
+UtilityLog deploy.sh 0.5.4
 
 用法:
   ./deploy.sh install    首次部署（建库建表 + 安装程序 + 配置服务 + 验证 + 端到端回归）
   ./deploy.sh upgrade    升级（git pull + 同步程序 + schema 变更与迁移
                           + 重启 + 验证 + 端到端回归）
+
+服务托管优先级（0.5.4）：supervisord（已装则自动接管，supervisorctl status utilitylog
+可查状态）→ launchd → 独立守护进程。supervisord 自身的开机自启 plist 由 upgrade
+自动生成到 ~/Library/LaunchAgents/，注册命令见升级输出提示。
 
 升级/部署的硬性顺序：先跑本脚本且看到「全部通过 ✅」，再提交源码。
 未经验证的版本不得发布。
@@ -264,8 +380,15 @@ wait_ready() {
   return 1
 }
 
-# 停掉旧实例：launchd 管理的 + pidfile 记录的 + 仍占用端口的残留
+# 停掉旧实例：supervisord 管理的 + launchd 管理的 + pidfile 记录的 + 仍占用端口的残留
 stop_service() {
+  # supervisord 托管中 → 先让它停 program（直接 kill 会被 autorestart 复活）
+  if supervisor_running; then
+    "$(dirname "$(find_supervisord)")/supervisorctl" -c "$SUPERVISOR_CONF" \
+      stop utilitylog >/dev/null 2>&1 || true
+    sleep 1
+  fi
+
   launchctl bootout "gui/$UID/$LAUNCHD_LABEL" 2>/dev/null || true
 
   if [ -f "$PIDFILE" ]; then
@@ -311,6 +434,38 @@ start_standalone() {
 }
 
 restart_service() {
+  # ---- 0.5.4：supervisord 优先链路 ----
+  write_supervisor_conf
+
+  # ① supervisord 已在管理 → 直接交给它重启（rsync 已同步新代码，restart 即生效）
+  if supervisor_running; then
+    if "$(dirname "$(find_supervisord)")/supervisorctl" -c "$SUPERVISOR_CONF" \
+        restart utilitylog >/dev/null 2>&1 && wait_ready; then
+      log "服务已由 supervisord 重启并就绪（supervisorctl status 可查）"
+      return 0
+    fi
+    warn "supervisord restart 未就绪，尝试 start；仍失败则转 launchd / 独立进程"
+    "$(dirname "$(find_supervisord)")/supervisorctl" -c "$SUPERVISOR_CONF" \
+      start utilitylog >/dev/null 2>&1 || true
+    if wait_ready; then
+      log "服务已由 supervisord 启动并就绪"
+      return 0
+    fi
+    "$(dirname "$(find_supervisord)")/supervisorctl" -c "$SUPERVISOR_CONF" \
+      stop utilitylog >/dev/null 2>&1 || true
+  # ② supervisord 没跑但已装好 → 清场后拉起 supervisord，让它接管
+  #    （必须先停旧实例：8099 被占会让 supervisord 的 program 绑不上端口）
+  elif find_supervisord >/dev/null 2>&1; then
+    stop_service
+    if start_supervisord && wait_ready; then
+      write_supervisor_plist
+      log "supervisord 已启动并接管 utilitylog"
+      return 0
+    fi
+    warn "supervisord 链路未就绪，转 launchd / 独立进程"
+    stop_service
+  fi
+
   stop_service
 
   local boot_ok=0

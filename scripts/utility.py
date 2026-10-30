@@ -22,7 +22,7 @@ from pathlib import Path
 
 import db_backend
 
-__version__ = "0.5.3"
+__version__ = "0.5.4"
 
 APP_DIR = db_backend.resolve_app_dir()
 DB_PATH = os.environ.get("UL_DB", str(APP_DIR / "data" / "utility.db"))

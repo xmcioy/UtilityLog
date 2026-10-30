@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # ============================================================
-# UtilityLog 服务守护（0.5.2）
+# UtilityLog 服务守护（0.5.4）
 #
 # 用途：launchd 注册不了的环境（SSH / CI / agent 会话没有 GUI 上下文），
 #       由 cron 每 2 分钟调用一次，发现服务没在听就拉起来。
 #       服务正常时本脚本立即退出，不做任何操作。
+#
+# 0.5.4 supervisord 托管适配：
+#   - supervisord 在管（sock 应答正常）→ 立即退出，program 重启是它的事；
+#   - supervisord 本身挂了（配置在但 sock 无应答）→ 先拉起 supervisord，
+#     program 交给它 autostart，不再自己直接拉 auth_server（避免双实例抢端口）。
 #
 # 与 deploy.sh 的关系：deploy.sh 负责「升级时重启」，本脚本负责「挂了自愈」。
 # 两者都遵守同一约定 —— 服务必须真的可用，而不是假装可用。
@@ -19,6 +24,8 @@ APP_DIR="${UL_APP_DIR:-$HOME/myapp/utilitylog}"
 PORT="${UL_AUTH_PORT:-8099}"
 LOG="$APP_DIR/auth_server.log"
 PIDFILE="$APP_DIR/.auth_server.pid"
+SUPERVISOR_CONF="$APP_DIR/supervisord.conf"
+SUPERVISOR_SOCK="$APP_DIR/supervisor.sock"
 
 stamp() { date '+%Y-%m-%d %H:%M:%S'; }
 
@@ -27,7 +34,47 @@ port_up() {
   (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null
 }
 
-# 已在跑 → 什么都不做（守护脚本必须足够安静，否则日志会被刷爆）
+# 定位 supervisord（uv 统一环境优先，其次 PATH）
+find_supervisord() {
+  local p
+  p=$(ls "$HOME/.local/share/uv/python"/*/bin/supervisord 2>/dev/null | head -1 || true)
+  [ -n "$p" ] || p=$(command -v supervisord 2>/dev/null || true)
+  printf '%s' "$p"
+}
+
+# supervisord 是否正在管理（sock 在且 supervisorctl 能应答）
+supervisor_running() {
+  [ -S "$SUPERVISOR_SOCK" ] || return 1
+  local ctl
+  ctl="$(dirname "$(find_supervisord)")/supervisorctl"
+  [ -x "$ctl" ] || return 1
+  "$ctl" -c "$SUPERVISOR_CONF" status >/dev/null 2>&1
+}
+
+# supervisord 在管 → 一切以它为准，watchdog 保持安静
+if supervisor_running; then
+  exit 0
+fi
+
+# supervisord 挂了但配置还在 → 拉起 supervisord，让 program 随 autostart 回来
+if [ -f "$SUPERVISOR_CONF" ]; then
+  sup_bin=$(find_supervisord)
+  if [ -n "$sup_bin" ]; then
+    echo "[watchdog $(stamp)] supervisord 未在运行，拉起 supervisord 接管" >> "$LOG"
+    rm -f "$SUPERVISOR_SOCK"
+    "$sup_bin" -c "$SUPERVISOR_CONF" >> "$APP_DIR/supervisord.log" 2>&1 || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+      if (exec 3<>"/dev/tcp/127.0.0.1/${PORT}") 2>/dev/null; then
+        echo "[watchdog $(stamp)] supervisord 已接管，服务恢复（端口 ${PORT}）" >> "$LOG"
+        exit 0
+      fi
+      sleep 1
+    done
+    echo "[watchdog $(stamp)] supervisord 拉起后服务仍未就绪，回退独立进程模式" >> "$LOG"
+  fi
+fi
+
+# 独立进程兜底：服务已在跑 → 什么都不做（守护脚本必须足够安静，否则日志会被刷爆）
 if port_up; then
   exit 0
 fi
