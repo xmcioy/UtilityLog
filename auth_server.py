@@ -33,6 +33,7 @@ import threading
 import time
 import traceback
 import urllib.parse
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -72,7 +73,7 @@ def ensure_auth_tables():
                 username VARCHAR(64) NOT NULL,
                 password_hash VARCHAR(512) NOT NULL,
                 display_name VARCHAR(128),
-                created_at DATETIME NOT NULL DEFAULT NOW(),
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 is_active TINYINT NOT NULL DEFAULT 1,
                 PRIMARY KEY (id), UNIQUE KEY uq_users_username (username)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -82,7 +83,7 @@ def ensure_auth_tables():
                 token VARCHAR(255) NOT NULL,
                 scope VARCHAR(32) NOT NULL DEFAULT 'bill:write',
                 expires_at VARCHAR(32),
-                created_at DATETIME NOT NULL DEFAULT NOW(),
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 last_used VARCHAR(32),
                 PRIMARY KEY (id), UNIQUE KEY uq_api_tokens_token (token)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -93,6 +94,18 @@ def ensure_auth_tables():
                 model_name VARCHAR(128),
                 theme VARCHAR(16) DEFAULT 'light',
                 updated_at VARCHAR(32)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+            CREATE TABLE IF NOT EXISTS mcp_apikeys (
+                id BIGINT NOT NULL AUTO_INCREMENT,
+                user_id BIGINT NOT NULL,
+                name VARCHAR(64) NOT NULL,
+                api_key VARCHAR(64) NOT NULL,
+                is_active TINYINT NOT NULL DEFAULT 1,
+                created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                last_used DATETIME,
+                PRIMARY KEY (id),
+                UNIQUE KEY uq_mcp_apikeys_key (api_key),
+                KEY idx_mcp_apikeys_user (user_id)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
             """
         else:
@@ -122,6 +135,16 @@ def ensure_auth_tables():
                 theme           TEXT DEFAULT 'light',
                 updated_at      TEXT
             );
+            CREATE TABLE IF NOT EXISTS mcp_apikeys (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id    INTEGER NOT NULL REFERENCES users(id),
+                name       TEXT NOT NULL,
+                api_key    TEXT NOT NULL UNIQUE,
+                is_active  INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+                last_used  TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_mcp_apikeys_user ON mcp_apikeys(user_id);
             """
         conn.executescript(ddl)
         conn.commit()
@@ -259,6 +282,84 @@ def reset_api_token(user_id):
     return issue_api_token(user_id)
 
 
+# ---------------- MCP 长期 API Key（mcp_apikeys 表，UUID4）----------------
+#
+# 与 api_tokens 解耦的独立表：一个用户可以持有多把 key，页面可增删。
+# 统一格式 UUID4（xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx），落库持久，
+# 服务重启 / 数据迁移都不会丢；Bearer 鉴权优先查本表，再兼容 api_tokens。
+
+def _mask_key(k):
+    k = k or ""
+    return (k[:8] + "…" + k[-4:]) if len(k) > 14 else "…"
+
+
+def list_mcp_keys(user_id):
+    """本人 Key 列表：返回**完整明文** api_key（网页需要可复制，不再"仅创建时可见"）。
+
+    安全边界：本函数只按 user_id 查本人数据，仅供 GET /api/apikeys（登录态、本人）
+    调用；他人 Key 不经过这里（家庭共享只共享账单，不共享凭据），因此不存在
+    借列表接口拿到别人 Key 的路径。
+    """
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            "SELECT id, name, api_key, is_active, created_at, last_used FROM mcp_apikeys "
+            "WHERE user_id=? ORDER BY id DESC", (user_id,)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            full = d.get("api_key") or ""
+            out.append({
+                "id": d.get("id"),
+                "name": d.get("name") or "",
+                "api_key": full,              # 明文：仅供本人页面渲染 + 复制
+                "prefix": _mask_key(full),    # 脱敏：兼容旧前端 / 日志展示
+                "is_active": int(d.get("is_active") or 0),
+                "created_at": d.get("created_at"),
+                "last_used": d.get("last_used"),
+            })
+        return out
+    finally:
+        conn.close()
+
+
+def create_mcp_key(user_id, name=None):
+    """新建一把 UUID4 格式的 MCP key，返回 (明文, name)；明文仅此一次可见"""
+    key = str(uuid.uuid4())
+    name = (name or "").strip()[:64] or ("key-" + key[:8])
+    with _lock:
+        conn = get_conn()
+        try:
+            conn.execute(
+                "INSERT INTO mcp_apikeys(user_id, name, api_key, is_active, created_at) "
+                "VALUES (?,?,?,1,?)",
+                (user_id, name, key, _now_str()))
+            conn.commit()
+        finally:
+            conn.close()
+    return key, name
+
+
+def delete_mcp_key(user_id, key_id):
+    """删除（吊销）一把 key；只允许操作自己的 key。返回 (ok, message)"""
+    try:
+        key_id = int(key_id)
+    except (TypeError, ValueError):
+        return False, "缺少有效 id"
+    with _lock:
+        conn = get_conn()
+        try:
+            row = conn.execute("SELECT id FROM mcp_apikeys WHERE id=? AND user_id=?",
+                               (key_id, user_id)).fetchone()
+            if row is None:
+                return False, "Key 不存在或无权操作"
+            conn.execute("DELETE FROM mcp_apikeys WHERE id=? AND user_id=?", (key_id, user_id))
+            conn.commit()
+        finally:
+            conn.close()
+    return True, "已删除"
+
+
 def change_password(user_id, old_password, new_password):
     """修改密码。校验旧密码，成功后吊销该用户全部 session（强制重新登录）。
 
@@ -307,18 +408,29 @@ def token_user(token, scopes=None):
     try:
         sql = ("SELECT t.user_id, u.username FROM api_tokens t JOIN users u ON t.user_id=u.id "
                "WHERE t.token=? AND u.is_active=1 "
-               "AND (t.expires_at IS NULL OR t.expires_at > datetime('now','localtime'))")
-        args = [token]
+               "AND (t.expires_at IS NULL OR t.expires_at > ?)")
+        args = [token, _now_str()]
         if scopes:
             sql += " AND t.scope IN (%s)" % ",".join("?" * len(scopes))
             args += list(scopes)
         # u.is_active=1：账号停用后，已签发的 token 立即失效
         row = conn.execute(sql, tuple(args)).fetchone()
-        if row is None:
-            return None
-        conn.execute("UPDATE api_tokens SET last_used=datetime('now','localtime') WHERE token=?", (token,))
-        conn.commit()
-        return row["user_id"], row["username"]
+        if row is not None:
+            conn.execute("UPDATE api_tokens SET last_used=? WHERE token=?", (_now_str(), token))
+            conn.commit()
+            return row["user_id"], row["username"]
+        # 回退：mcp_apikeys 表（UUID4 格式的长期 MCP apikey，独立于 api_tokens，
+        # 服务重启 / 换库后仍持久；仅 Bearer 的 api 通道放行，网页 session 不放行）
+        if scopes is None or "api" in scopes:
+            mrow = conn.execute(
+                "SELECT k.user_id, u.username FROM mcp_apikeys k JOIN users u ON k.user_id=u.id "
+                "WHERE k.api_key=? AND k.is_active=1 AND u.is_active=1", (token,)).fetchone()
+            if mrow is not None:
+                conn.execute("UPDATE mcp_apikeys SET last_used=? WHERE api_key=?",
+                             (_now_str(), token))
+                conn.commit()
+                return mrow["user_id"], mrow["username"]
+        return None
     finally:
         conn.close()
 
@@ -327,8 +439,18 @@ def token_user(token, scopes=None):
 
 # 网页会话 token 的 scope；API Key 走 Bearer，见 API_SCOPE
 SESSION_SCOPES = ("session",)
-# Bearer 通道：长期 API Key 与网页会话都接受（脚本/技能两种用法都要照顾）
-BEARER_SCOPES = ("api", "session")
+# Bearer 通道：只认长期 API Key（scope='api'，不过期）。
+# 0.5.6 起不再接受 scope='session'：会话 token 会随登录轮换/过期，
+# 一旦被当成 API Key 填进 MCP 配置，就会表现为「时好时坏 401」，
+# 且让「登录 token」与「API Key」两个值混淆。两个值必须严格分离。
+BEARER_SCOPES = ("api",)
+
+# 401 文案：点名 API Key，并明确「不要重试，让用户提供新的」，
+# 否则调用方（AI 客户端）只会笼统报鉴权失败然后反复重试。
+ERR_INVALID_APIKEY = (
+    "API Key 无效：Bearer 必须填网页「设置」里签发的长期 API Key（scope=api），"
+    "不能用登录会话 token。请让用户提供新的 API Key 后更新配置，不要重复重试。"
+)
 
 
 def auth_from_cookie(headers):
@@ -371,6 +493,18 @@ def current_user(headers):
             or auth_from_basic(headers))
 
 
+def unauth_error(headers):
+    """鉴权失败时的文案。
+
+    带 Bearer 说明调用方用的是 API Key 通道 → 必须点名 API Key 并说明别重试；
+    否则才回笼统的「未登录」。
+    """
+    auth = headers.get("Authorization", "")
+    if auth.startswith("Bearer "):
+        return ERR_INVALID_APIKEY
+    return "未登录：请先登录，或携带 Authorization: Bearer <API Key>"
+
+
 # ---------------- 页面与静态服务 ----------------
 
 def send_login_page(handler):
@@ -409,6 +543,15 @@ def send_data_js(handler, uid, username):
     handler.send_header("Cache-Control", "no-store")
     handler.end_headers()
     handler.wfile.write(body)
+
+
+def _now_str():
+    """跨后端统一时间字面量：SQLite 与 MySQL 都按 'YYYY-MM-DD HH:MM:SS' 存取。
+
+    业务 SQL 一律用 ? 传本值，禁止在 SQL 里写 datetime('now','localtime') / NOW()，
+    这样才能同一份 SQL 同时跑 SQLite 与 MySQL（无需方言翻译）。
+    """
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
 
 
 def _json_default(o):
@@ -529,14 +672,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/bills/upload":
             user = current_user(self.headers)
             if not user:
-                self._json_err("未登录", 401)
+                self._json_err(unauth_error(self.headers), 401)
                 return
             self._handle_bill_upload(user[0], user[1])
             return
         if path == "/api/bills":
             user = current_user(self.headers)
             if not user:
-                self._json_err("未登录", 401)
+                self._json_err(unauth_error(self.headers), 401)
                 return
             self._handle_bill_save(user[1])
             return
@@ -544,7 +687,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/bills/check":
             user = current_user(self.headers)
             if not user:
-                self._json_err("未登录", 401)
+                self._json_err(unauth_error(self.headers), 401)
                 return
             self._handle_bill_check(user[1])
             return
@@ -558,7 +701,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             user = current_user(self.headers)
             if not user:
-                self._json_err("未登录", 401)
+                self._json_err(unauth_error(self.headers), 401)
                 return
             self._handle_api_post(path, user[0], user[1])
             return
@@ -646,8 +789,7 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_mcp(self):
         user = current_user(self.headers)
         if not user:
-            self._json_err("未登录：请携带 Authorization: Bearer <API Key> "
-                           "（网页「设置」中重置获取）", 401)
+            self._json_err(unauth_error(self.headers), 401)
             return
 
         raw_len = self.headers.get("Content-Length")
@@ -736,6 +878,12 @@ class Handler(BaseHTTPRequestHandler):
                 toks = list_api_tokens(uid)
             self._json({"ok": True, "tokens": toks,
                         "one_time_plaintext": plaintext})
+            return
+
+        if path == "/api/apikeys":
+            # MCP 长期 API Key 列表（mcp_apikeys 表，UUID4；一用户多把，可增删）
+            # 本人可见完整明文（网页要能直接复制），他人 Key 本接口取不到。
+            self._json({"ok": True, "keys": list_mcp_keys(uid)})
             return
 
         if path == "/api/families":
@@ -1021,6 +1169,21 @@ class Handler(BaseHTTPRequestHandler):
                         "note": "请立即复制保存，之后无法再查看完整值"})
             return
 
+        if path == "/api/apikeys":
+            key, name = create_mcp_key(uid, field("name"))
+            # 明文仅此一次返回；列表接口只给前缀
+            self._json({"ok": True, "api_key": key, "name": name,
+                        "note": "请立即复制保存，之后只能看到前缀"})
+            return
+
+        if path == "/api/apikeys/delete":
+            ok, msg = delete_mcp_key(uid, field("id"))
+            if not ok:
+                self._json_err(msg, 400)
+                return
+            self._json({"ok": True, "message": msg})
+            return
+
         if path == "/api/password":
             ok, msg = change_password(uid, field("old"), field("new"))
             if not ok:
@@ -1097,7 +1260,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         # 未登录：API 一律 401 JSON；脚本/数据类 401；页面类回登录页
         if path.startswith("/api/"):
-            self._json_err("未登录", 401)
+            self._json_err(unauth_error(self.headers), 401)
             return
         if path.endswith((".js", ".json", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".css")):
             self.send_response(401)

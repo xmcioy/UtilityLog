@@ -60,17 +60,26 @@
     <a href="/logout">退出登录</a>
   </div>
 
-  <!-- API Key -->
+  <!-- MCP API Key -->
   <div class="card">
-    <h2>API Key</h2>
-    <p class="desc">供 AI 技能或外部脚本调用（Bearer Token）。完整值仅在生成时显示一次。</p>
-    <div class="keybox">
-      <div class="mono" id="keyDisplay">尚未生成</div>
+    <h2>MCP API Key</h2>
+    <p class="desc">
+      供 MCP / AI 技能 / 外部脚本调用（<span class="mono">Authorization: Bearer &lt;key&gt;</span>）。
+      一个账号可持有多把，统一 UUID4 格式，存库持久，服务重启不丢；<b>下方列表显示完整 Key，可逐行一键复制</b>（仅本人可见，他人不可见）。
+    </p>
+    <div class="row" style="align-items:flex-end">
+      <div style="flex:1;min-width:180px">
+        <label for="keyName" style="margin-top:0">备注名（可选）</label>
+        <input id="keyName" placeholder="如：家里脚本 / Marvis MCP">
+      </div>
+      <button id="btnAddKey">添加 API Key</button>
     </div>
-    <div class="row">
-      <button id="btnGenKey">生成 / 重置</button>
-      <button class="ghost" id="btnCopyKey" disabled>复制</button>
-      <span class="hint" style="margin:0">重置会使旧 Key 立即失效</span>
+    <div class="keybox" id="newKeyBox" style="display:none">
+      <div class="mono" id="keyDisplay"></div>
+    </div>
+    <div class="row" id="newKeyRow" style="display:none">
+      <button class="ghost" id="btnCopyKey">复制新 Key</button>
+      <span class="hint" style="margin:0">完整值不随页面关闭消失，之后可在下方列表再复制</span>
     </div>
     <div id="keyMsg"></div>
     <div id="keyList" style="margin-top:14px"></div>
@@ -136,70 +145,141 @@ async function loadMe(){
   } catch(e){}
 }
 
-// ---------- API Key ----------
-let plainKey = "";
-
-async function loadTokens(){
+// ---------- MCP API Key（一用户多把，UUID4）----------
+async function loadKeys(){
   try{
-    const {data} = await api("/api/tokens");
+    const {data} = await api("/api/apikeys");
     if (!data.ok) return;
-    const list = data.tokens || [];
-    // 服务端在列表为空时会自动签发一把，并随这次响应一次性返回明文。
-    // 必须在这里接住 —— 否则用户拿到的是一把自己从未见过明文的 Key，等于不可用。
-    if (data.one_time_plaintext){
-      plainKey = data.one_time_plaintext;
-      $("keyDisplay").textContent = plainKey;
-      $("btnCopyKey").disabled = false;
-      showMsg($("keyMsg"), "已自动生成一把 API Key，请立即复制保存（之后只能看到前缀）", "ok");
-    }
+    const list = data.keys || [];
     if (!list.length){
-      $("keyList").innerHTML = `<div class="hint">还没有 API Key</div>`;
+      $("keyList").innerHTML = `<div class="hint">还没有 API Key，点上方「添加 API Key」创建</div>`;
       return;
     }
-    const rows = list.map(t => `<tr>
-      <td class="mono">${esc(t.prefix)}</td>
-      <td>${esc(t.created_at || "-")}</td>
-      <td>${esc(t.last_used || "从未使用")}</td>
-    </tr>`).join("");
+    const rows = list.map(k => {
+      // Key 列直接渲染完整明文（等宽、可选中），每行给一个「复制」按钮；
+      // 若服务端只回 prefix（旧版本/脱敏），退化为展示 prefix 且复制按钮禁用。
+      const full = k.api_key || "";
+      const shown = full || k.prefix || "";
+      const cell = full
+        ? `<span class="mono" style="user-select:text;-webkit-user-select:text">${esc(full)}</span>`
+        : `<span class="mono">${esc(shown)}</span>`;
+      const copyBtn = full
+        ? `<button class="ghost sm" data-copy="${esc(k.id)}">复制</button>`
+        : `<button class="ghost sm" disabled title="服务端未返回完整 Key">复制</button>`;
+      return `<tr>
+      <td>${esc(k.name || "-")}</td>
+      <td style="max-width:420px">${cell}</td>
+      <td>${esc(k.created_at || "-")}</td>
+      <td>${esc(k.last_used || "从未使用")}</td>
+      <td style="white-space:nowrap">${copyBtn} <button class="ghost sm" data-del="${esc(k.id)}" data-name="${esc(k.name || "")}">删除</button></td>
+    </tr>`;}).join("");
     $("keyList").innerHTML = `<table>
-      <thead><tr><th>Key</th><th>创建时间</th><th>最近使用</th></tr></thead>
+      <thead><tr><th>备注名</th><th>Key</th><th>创建时间</th><th>最近使用</th><th>操作</th></tr></thead>
       <tbody>${rows}</tbody></table>`;
+    $("keyList").querySelectorAll("button[data-del]").forEach(b => {
+      b.onclick = () => deleteKey(b.getAttribute("data-del"), b.getAttribute("data-name"));
+    });
+    $("keyList").querySelectorAll("button[data-copy]").forEach(b => {
+      const hit = list.find(k => String(k.id) === String(b.getAttribute("data-copy")));
+      b.onclick = () => copyText(hit && hit.api_key ? hit.api_key : "", $("keyMsg"), b);
+    });
   } catch(e){}
 }
 
-$("btnGenKey").onclick = async () => {
-  if (!confirm("重置后旧 Key 立即失效，使用旧 Key 的技能/脚本需更新。继续？")) return;
-  const btn = $("btnGenKey");
+async function addKey(){
+  const btn = $("btnAddKey");
   btn.disabled = true;
   try{
-    const {data} = await api("/api/tokens/reset", {method:"POST"});
+    const {data} = await api("/api/apikeys", {
+      method:"POST",
+      headers:{"Content-Type":"application/x-www-form-urlencoded"},
+      body:new URLSearchParams({name:$("keyName").value || ""}).toString()
+    });
     if (data.ok){
-      plainKey = data.token;
-      $("keyDisplay").textContent = plainKey;
-      $("btnCopyKey").disabled = false;
-      showMsg($("keyMsg"), "已生成新 Key，请立即复制保存（之后只能看到前缀）", "ok");
-      loadTokens();
+      $("keyDisplay").textContent = data.api_key;
+      $("newKeyBox").style.display = "";
+      $("newKeyRow").style.display = "";
+      $("keyName").value = "";
+      showMsg($("keyMsg"), "已创建，点「复制新 Key」或下方列表的「复制」即可复制（列表随时可查看完整值）", "ok");
+      loadKeys();
     } else {
-      showMsg($("keyMsg"), data.error || "生成失败", "err");
+      showMsg($("keyMsg"), data.error || "创建失败", "err");
     }
   } catch(e){
     showMsg($("keyMsg"), "请求失败：" + e.message, "err");
   } finally { btn.disabled = false; }
-};
+}
+
+async function deleteKey(id, name){
+  if (!confirm(`删除后该 Key 立即失效，使用它的 MCP / 脚本需换新 Key。确认删除${name ? "「" + name + "」" : ""}？`)) return;
+  try{
+    const {data} = await api("/api/apikeys/delete", {
+      method:"POST",
+      headers:{"Content-Type":"application/x-www-form-urlencoded"},
+      body:new URLSearchParams({id:String(id)}).toString()
+    });
+    if (data.ok){
+      showMsg($("keyMsg"), "已删除", "ok");
+      loadKeys();
+    } else {
+      showMsg($("keyMsg"), data.error || "删除失败", "err");
+    }
+  } catch(e){
+    showMsg($("keyMsg"), "请求失败：" + e.message, "err");
+  }
+}
+
+$("btnAddKey").onclick = addKey;
+
+/* 通用复制：优先 Clipboard API，不可用/被拒时降级到 execCommand，
+   再失败就明确提示「手动选中复制」，绝不静默失败。 */
+async function copyText(text, msgEl, btn){
+  const box = msgEl || $("keyMsg");
+  const tip = (t, kind) => { try{ showMsg(box, t, kind); }catch(e){} };
+  const flash = () => {
+    if (!btn) return;
+    const old = btn.textContent;
+    btn.textContent = "已复制";
+    setTimeout(() => { btn.textContent = old; }, 1200);
+  };
+  const t = text || "";
+  if (!t){ tip("没有可复制的 Key", "err"); return false; }
+  const legacy = () => {
+    const ta = document.createElement("textarea");
+    ta.value = t;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-1000px";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, t.length);
+    let ok = false;
+    try{ ok = document.execCommand("copy"); }catch(e){ ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText){
+    try{
+      await navigator.clipboard.writeText(t);
+      tip("已复制到剪贴板", "ok"); flash(); return true;
+    }catch(e){
+      if (legacy()){ tip("已复制（降级模式）", "ok"); flash(); return true; }
+      tip("浏览器拒绝了剪贴板权限：请手动选中 Key 后按 ⌘C 复制", "err"); return false;
+    }
+  }
+  if (legacy()){ tip("已复制（降级模式）", "ok"); flash(); return true; }
+  tip("当前浏览器不支持自动复制：请手动选中 Key 后按 ⌘C 复制", "err");
+  return false;
+}
 
 $("btnCopyKey").onclick = async () => {
-  if (!plainKey) return;
-  try{
-    await navigator.clipboard.writeText(plainKey);
-    showMsg($("keyMsg"), "已复制到剪贴板", "ok");
-  } catch(e){
-    // 剪贴板不可用时选中文本让用户手动复制
-    const r = document.createRange();
-    r.selectNodeContents($("keyDisplay"));
-    const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
-    showMsg($("keyMsg"), "自动复制失败，已选中文本，请按 ⌘C / Ctrl+C", "err");
-  }
+  const v = $("keyDisplay").textContent.trim();
+  if (!v){ showMsg($("keyMsg"), "没有可复制的 Key，请先添加", "err"); return; }
+  await copyText(v, $("keyMsg"), $("btnCopyKey"));
 };
+
+loadKeys();
 
 // ---------- 修改密码 ----------
 $("btnChangePass").onclick = async () => {
@@ -333,7 +413,7 @@ async function loadMembers(fid){
 }
 
 loadMe();
-loadTokens();
+loadKeys();
 loadFamilies();
 </script>
 </body>

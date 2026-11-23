@@ -34,8 +34,8 @@ import time
 import urllib.parse
 import urllib.request
 
-# /usr/bin/python3 与 launchd 的运行时保持一致（PATH 里的 python3 未必有 pymysql）
-PY = os.environ.get("UL_PY", "/usr/bin/python3")
+# 与服务托管使用同一解释器（deploy.sh 以 UL_PY 传入；PATH 里的 python3 未必有 pymysql）
+PY = os.environ.get("UL_PY", sys.executable or "/usr/bin/python3")
 REPO = os.environ.get("UL_REPO_DIR", os.path.expanduser("~/project/UtilityLog"))
 APP = os.environ.get("UL_APP_DIR", os.path.expanduser("~/myapp/utilitylog"))
 PORT = int(os.environ.get("UL_AUTH_PORT", "8099"))
@@ -208,6 +208,8 @@ def cleanup():
                 " (SELECT id FROM families WHERE name=%s)" % repr(FAM),
                 "DELETE FROM families WHERE name=%s" % repr(FAM),
                 "DELETE FROM api_tokens WHERE user_id IN"
+                " (SELECT id FROM users WHERE username LIKE '%s%%')" % TAG,
+                "DELETE FROM mcp_apikeys WHERE user_id IN"
                 " (SELECT id FROM users WHERE username LIKE '%s%%')" % TAG,
                 "DELETE FROM users WHERE username LIKE '%s%%'" % TAG,
             ]:
@@ -512,6 +514,41 @@ def run_all():
     w2 = Web()
     code, body = w2.get("/api/me", {"Authorization": "Basic " + basic})
     check("Basic 用户名密码通道可用", code == 200, "code=%s" % code)
+
+    # ---- MCP API Key 列表完整明文（0.6.x：网页要能直接复制，不再"仅创建时可见"）----
+    print("[e2e] 3.2 MCP API Key 列表完整明文", flush=True)
+    code, body = w.post("/api/apikeys", {"name": "e2e_plain_key"})
+    created_key = json.loads(body).get("api_key", "") if code == 200 else ""
+    check("POST /api/apikeys 创建 Key 返回明文",
+          code == 200 and len(created_key) == 36, "len=%d" % len(created_key))
+
+    code, body = w.get("/api/apikeys")
+    keys = json.loads(body).get("keys", []) if code == 200 else []
+    target = next((k for k in keys if k.get("name") == "e2e_plain_key"), {})
+    full = target.get("api_key", "")
+    pre = target.get("prefix", "") or ""
+    check("GET /api/apikeys 本人列表返回完整明文 Key（36 位 UUID4）",
+          code == 200 and len(full) == 36 and full == created_key, "len=%d" % len(full))
+    check("同一列表仍保留脱敏 prefix（兼容旧前端/日志）",
+          pre.startswith(full[:8]) and pre.endswith(full[-4:]), "prefix=%s" % pre)
+    code, _ = w.get("/api/me", {"Authorization": "Bearer " + full})
+    check("列表里的明文 Key 可直接作 Bearer 调用", code == 200, "code=%s" % code)
+
+    # 越权边界：别的登录用户拿不到我列表里的 Key
+    wb = Web()
+    wb.post("/login", {"user": U_B, "pass": PASS_B})
+    codeb, bodyb = wb.get("/api/apikeys")
+    bkeys = json.loads(bodyb).get("keys", []) if codeb == 200 else []
+    check("他人 /api/apikeys 不含我的 Key（本人隔离）",
+          codeb == 200 and all(k.get("api_key") != created_key for k in bkeys)
+          and created_key not in bodyb,
+          "%d 个 key" % len(bkeys))
+    code, _ = w.get("/api/users")
+    check("无他人凭据列表接口（他人 Key 无处可取）",
+          code in (401, 403, 404, 405), "code=%s" % code)
+
+    code, body = w.post("/api/apikeys/delete", {"id": str(target.get("id"))})
+    check("POST /api/apikeys/delete 删除自建 Key", code == 200, "code=%s" % code)
 
     code, body = w.get("/api/families")
     fams = json.loads(body).get("families", []) if code == 200 else []

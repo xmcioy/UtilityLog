@@ -44,6 +44,9 @@
 | GET | `/api/me` | 必须 | 当前登录用户信息 |
 | GET | `/api/tokens` | 必须 | API Key 列表（仅前缀）；**列表为空时自动签发一把并一次性返回明文** |
 | POST | `/api/tokens/reset` | 必须 | 重置 API Key，返回一次明文（旧 Key 立即失效） |
+| GET | `/api/apikeys` | 必须 | MCP API Key 列表（`mcp_apikeys` 表；一用户多把，**本人可见完整明文** + 脱敏 `prefix`） |
+| POST | `/api/apikeys` | 必须 | 新建一把 UUID4 格式 MCP Key（表单 `name`），响应回明文 |
+| POST | `/api/apikeys/delete` | 必须 | 删除自己的某把 MCP Key（表单 `id`） |
 | POST | `/api/password` | 必须 | 修改密码，成功后当前会话全部失效 |
 | GET | `/api/families` | 必须 | 可见家庭列表（含被共享的），标注 `can_manage_members` |
 | GET | `/api/families/{id}/members` | 必须 | 家庭成员列表（仅成员可见） |
@@ -353,3 +356,32 @@ curl -b cookies.txt -X POST http://127.0.0.1:8089/api/families \
   端到端回归，未通过即判定该版本不可发布）
 - 部署见 README「一键部署 / nginx 反代」；服务托管见 `scripts/deploy.sh` / `deploy.py`
   （无 GUI 会话上下文时自动回退独立进程）
+
+## 6. MCP API Key 管理（`/api/apikeys`，一用户多把）
+
+`mcp_apikeys` 表与 `api_tokens` 并列，专存 AI 客户端用的长期 Key：
+
+- 字段：`id / user_id / name / api_key / is_active / created_at / last_used`
+- `api_key` 为 UUID4，唯一索引；`user_id` 普通索引；`name` 不唯一（可多把同名）
+- 落库持久，服务重启 / 数据迁移都不丢；网页「设置」面板可增删，列表**显示完整明文并可逐行复制**（仅本人可见）
+- 鉴权：`Authorization: Bearer <UUID>` → 先查 `mcp_apikeys`（命中更新 `last_used`），再回退 `api_tokens`
+  - 网页 Cookie 会话只认 `scope='session'`，不放行 MCP Key；MCP Key 只走 Bearer 的 `api` 通道
+
+```bash
+# 列表（本人 Key 明文可见；prefix 为脱敏版本，兼容旧前端与日志展示）
+curl -H "Authorization: Bearer $UL_API_KEY" http://127.0.0.1:8089/api/apikeys
+200 {"ok": true, "keys": [{"id": 1, "name": "marvis-mcp",
+     "api_key": "013c5c25-8f0e-4a1b-9d77-2c9e1f0f5ba1", "prefix": "013c5c25…5ba1",
+     "is_active": 1, "created_at": "2026-11-22 15:50:31", "last_used": "2026-11-22 16:32:49"}]}
+
+# 新建（表单；明文只出现这一次）
+curl -X POST -H "Authorization: Bearer $UL_API_KEY" -d "name=家里脚本" \
+     http://127.0.0.1:8089/api/apikeys
+200 {"ok": true, "api_key": "fa3a054d-71b2-4bce-a20c-85095bbbbf92", "name": "家里脚本",
+     "note": "创建成功；完整值之后仍可在列表查看并复制"}
+
+# 删除（只能删自己的）
+curl -X POST -H "Authorization: Bearer $UL_API_KEY" -d "id=2" \
+     http://127.0.0.1:8089/api/apikeys/delete
+200 {"ok": true, "message": "已删除"}
+```

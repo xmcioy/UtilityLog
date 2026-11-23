@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 变更
+- **2026-11-23 21:41 · file-agent** — MCP API Key 列表明文+每行复制（对等 ShoppingLog）：本人返回完整 api_key 保留 prefix，前端等宽明文+copyText 三级降级；隔离实例 10/10、生产探针 9/9、单测 17/17+18/18（文件：auth_server.py site/settings.html scripts/e2e_verify.py docs/API.md CHANGELOG.md）
+- **2026-11-23 21:40 · file-agent** — MCP API Key 列表显示完整明文 + 每行一键复制（对等 ShoppingLog）。
+  后端 `list_mcp_keys` 对**本人**返回完整 `api_key`（UUID4 明文），同时保留脱敏 `prefix` 兼容旧前端与日志；
+  `GET /api/apikeys` 仍只按登录态 `user_id` 查本人数据，他人 Key 取不到（家庭共享只共享账单、不共享凭据），
+  管理员/他人视角不存在明文暴露面。前端 `site/settings.html` 的 Key 列由前缀改为等宽明文 + 每行「复制」按钮，
+  新增通用 `copyText`（Clipboard API → `execCommand` → 手动选中三级降级，绝不静默失败），
+  「复制新 Key」按钮复用同一实现；页面文案同步改为「列表随时可查看完整值」。
+  验证：隔离 SQLite 实例 10/10（明文一致、prefix 兼容、Bearer 可用、他人隔离、未登录 401、删除回归）；
+  生产 8099 一次性探针账号 9/9（接口实返 36 位明文并可直接 Bearer 鉴权，探针账号已清理）；
+  单测 `test_db_backend` 17/17、`test_bill_parser` 18/18 全通过。
+  （文件：auth_server.py site/settings.html scripts/e2e_verify.py docs/API.md CHANGELOG.md）
+
+### 新增
+- **MCP API Key 独立表（0.6.x）** — 新增 `mcp_apikeys`（`id / user_id / name / api_key / is_active / created_at / last_used`），
+  与 ShoppingLog 同构：`api_key` 为 UUID4 唯一索引、`user_id` 普通索引、`name` 不唯一（一用户多把）。
+  鉴权 `Bearer` 优先查本表（命中刷新 `last_used`），再回退 `api_tokens`；网页 Cookie 会话不放行 MCP Key。
+  新增 `GET /api/apikeys`、`POST /api/apikeys`、`POST /api/apikeys/delete`，设置页改为多 Key 列表 + 添加 + 删除。
+  建表写入 `ensure_auth_tables`（MySQL / SQLite 双分支），服务重启与换库均不丢。
+
 ## [0.5.5] - 2026-10-31
 
 ### 修复
