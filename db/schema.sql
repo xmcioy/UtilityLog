@@ -1,6 +1,6 @@
 -- ============================================================
 -- UtilityLog 数据库 Schema（SQLite）
--- 版本: 0.4.0
+-- 版本: 0.6.0
 -- 说明:
 --   - 多用户（users / api_tokens / user_settings）已启用
 --   - families 与 bills_* 均带 user_id，数据按用户隔离
@@ -45,7 +45,10 @@ CREATE TABLE IF NOT EXISTS bills_water (
     sewage_unit_price REAL,                       -- 污水单价（元/m³）
     water_fee         REAL,                       -- 水费金额（元）
     sewage_fee        REAL,                       -- 污水处理费金额（元）
-    amount            REAL,                       -- 费用合计（元）= water_fee + sewage_fee
+    base_amount       REAL,                       -- 基础费（元）：第一档/未加价部分
+    surcharge_amount  REAL,                       -- 阶梯加价合计（元）= Σ bill_tiers.surcharge_amount
+    billing_mode      TEXT,                       -- 计费模式：flat（不分档）/ base（仅基础）/ surcharge（基础+加价）
+    amount            REAL,                       -- 费用合计（元）= base_amount + surcharge_amount
     bill_date         TEXT,                       -- 账单日期 YYYY-MM-DD
     image             TEXT,                       -- 截图相对路径（site/images 下）
     note              TEXT,
@@ -79,7 +82,10 @@ CREATE TABLE IF NOT EXISTS bills_electric (
     peak_price          REAL,                     -- 峰单价
     valley_usage        REAL,                     -- 谷电量
     valley_price        REAL,                     -- 谷单价
-    amount              REAL,                     -- 费用合计（元）
+    base_amount         REAL,                     -- 基础电费（元，未含阶梯加价）
+    surcharge_amount    REAL,                     -- 阶梯加价合计（元）= Σ bill_tiers.surcharge_amount
+    billing_mode        TEXT,                     -- 计费模式：flat / base / surcharge
+    amount              REAL,                     -- 费用合计（元）= base_amount + surcharge_amount
     bill_date           TEXT,
     image               TEXT,
     note                TEXT,
@@ -104,7 +110,10 @@ CREATE TABLE IF NOT EXISTS bills_gas (
     prev_reading   REAL,
     cur_reading    REAL,
     unit_price     REAL,                          -- 单价（元/m³）
-    amount         REAL,                          -- 费用（元）
+    base_amount    REAL,                          -- 基础费（元，未含阶梯加价）
+    surcharge_amount REAL,                        -- 阶梯加价合计（元）= Σ bill_tiers.surcharge_amount
+    billing_mode   TEXT,                          -- 计费模式：flat / base / surcharge
+    amount         REAL,                          -- 费用合计（元）= base_amount + surcharge_amount
     bill_date      TEXT,
     image          TEXT,
     note           TEXT,
@@ -115,6 +124,47 @@ CREATE TABLE IF NOT EXISTS bills_gas (
     created_at     TEXT NOT NULL DEFAULT (datetime('now','localtime')),
     UNIQUE(family_id, bill_month)
 );
+
+-- ------------------------------------------------------------
+-- 阶梯分档明细子表（0.6.0）
+--
+-- 背景：阶梯计费的「二档加价」此前只能塞进 note / tier_detail 文本，
+--       无法结构化统计与展示，也无法保证「加价合计 = 总额 - 基础额」。
+--
+-- 语义：
+--   - bill_type + bill_id 定位所属账单（三张 bills 表 id 空间独立，必须带类型）
+--   - tier_no：1/2/3…；tier_name：第一档 / 第二档 / 第三档
+--   - usage/peak_usage/valley_usage：本档用量（水/气用 usage，电可拆峰谷）
+--   - unit_price/peak_price/valley_price：本档**含加价后的执行单价**
+--   - surcharge_unit：本档**加价单价**（元/单位，如 0.05）
+--   - surcharge_amount：本档加价金额（元），满足金额不变式：
+--         amount = base_amount + surcharge_amount
+--         surcharge_amount = Σ bill_tiers.surcharge_amount
+--   - amount：本档金额（基础 + 加价），供前端堆叠柱按档着色
+--   - source：数据来源 bill（账单实收）/ estimate（按标准推算）
+-- 约束：同一账单同档唯一，重录入时整组替换（先删后插）
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS bill_tiers (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    bill_type        TEXT NOT NULL,               -- water / electric / gas
+    bill_id          INTEGER NOT NULL,            -- bills_* 表 id
+    tier_no          INTEGER NOT NULL,            -- 档序号 1/2/3
+    tier_name        TEXT,                        -- 第一档 / 第二档 / 第三档
+    usage            REAL,                        -- 本档用量
+    peak_usage       REAL,                        -- 本档峰用量（电）
+    valley_usage     REAL,                        -- 本档谷用量（电）
+    unit_price       REAL,                        -- 本档执行单价（含加价）
+    peak_price       REAL,                        -- 本档执行峰价（含加价）
+    valley_price     REAL,                        -- 本档执行谷价（含加价）
+    surcharge_unit   REAL,                        -- 本档加价单价
+    surcharge_amount REAL,                        -- 本档加价金额（元）
+    amount           REAL,                        -- 本档金额（元）
+    source           TEXT DEFAULT 'bill',         -- bill / estimate
+    created_at       TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    UNIQUE(bill_type, bill_id, tier_no)
+);
+
+CREATE INDEX IF NOT EXISTS idx_bill_tiers_bill ON bill_tiers(bill_type, bill_id);
 
 -- ============================================================
 -- 多用户表（0.2 起启用）

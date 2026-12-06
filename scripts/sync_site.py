@@ -29,6 +29,12 @@ def main():
     if not user:
         raise SystemExit("ERROR: no sync user configured (set UL_USER or auth_config.json or UL_SYNC_USER)")
     data = dump_json(user)
+    # 保护：用户不存在或后端选错时 dump 会返回 0 条账单，直接拒绝写入，避免把线上 data.js 清空
+    if not data.get("bills"):
+        raise SystemExit(
+            "ERROR: user=%s 在 backend=%s 下查不到任何账单，已终止写入 site/data.js "
+            "（检查 UL_SYNC_USER / auth_config.json 与 db_config.json 的 backend）"
+            % (user, db_backend.get_backend()))
     SITE.mkdir(parents=True, exist_ok=True)
     js = "window.UTILITY_DATA = " + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + ";"
     with open(DATA_JS, "w", encoding="utf-8") as f:

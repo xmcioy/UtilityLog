@@ -543,9 +543,15 @@ def run_all():
           codeb == 200 and all(k.get("api_key") != created_key for k in bkeys)
           and created_key not in bodyb,
           "%d 个 key" % len(bkeys))
-    code, _ = w.get("/api/users")
-    check("无他人凭据列表接口（他人 Key 无处可取）",
-          code in (401, 403, 404, 405), "code=%s" % code)
+    code, body = w.get("/api/users")
+    # /api/users 是 0.4.1 起共享选人用的公开列表接口（只 SELECT username/display_name），
+    # 断言应为「不泄露任何凭据」而非「接口不存在」；若将来收紧为不开放，也算通过。
+    check("他人列表接口不泄露凭据（/api/users 仅用户名，无 Key/密码/哈希）",
+          code in (401, 403, 404, 405)
+          or (code == 200 and created_key not in body
+              and '"api_key"' not in body and '"password"' not in body
+              and '"password_hash"' not in body),
+          "code=%s len=%d" % (code, len(body)))
 
     code, body = w.post("/api/apikeys/delete", {"id": str(target.get("id"))})
     check("POST /api/apikeys/delete 删除自建 Key", code == 200, "code=%s" % code)

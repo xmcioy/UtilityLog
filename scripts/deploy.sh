@@ -31,6 +31,24 @@ set -euo pipefail
 # ---------- 路径与环境（$HOME 推导，不硬编码用户名） ----------
 REPO_DIR="${UL_REPO_DIR:-$HOME/project/UtilityLog}"
 APP_DIR="${UL_APP_DIR:-$HOME/myapp/utilitylog}"
+
+# ---------- Python 解释器（0.6.1：全链路统一 3.14） ----------
+# ⚠️ 服务托管（supervisord / launchd / 独立进程）、迁移脚本、单元测试、E2E
+#    必须使用同一个解释器。历史上 ini/plist 各自写死 /usr/bin/python3（系统 3.9），
+#    导致「代码按 3.14 写、服务仍跑 3.9」的分裂状态 —— 统一从 resolve_python 取。
+# 优先级：UL_PYTHON 显式指定 > uv 管理的 cpython-3.14 > PATH 上的 python3.14 > 系统 python3
+resolve_python() {
+  local p
+  if [ -n "${UL_PYTHON:-}" ]; then printf '%s' "$UL_PYTHON"; return 0; fi
+  for p in "$HOME"/.local/share/uv/python/cpython-3.14.7-macos-*/bin/python3.14 \
+           "$HOME"/.local/share/uv/python/cpython-3.14-macos-*/bin/python3.14; do
+    if [ -x "$p" ]; then printf '%s' "$p"; return 0; fi
+  done
+  p=$(command -v python3.14 2>/dev/null || true)
+  if [ -n "$p" ] && [ -x "$p" ]; then printf '%s' "$p"; return 0; fi
+  printf '%s' /usr/bin/python3
+}
+PY="$(resolve_python)"
 # launchd 标签由当前用户名派生（可用 UL_LAUNCHD_LABEL 覆盖），不硬编码具体用户名
 LAUNCHD_LABEL="${UL_LAUNCHD_LABEL:-com.$(id -un).utility-auth}"
 PLIST="$HOME/Library/LaunchAgents/$LAUNCHD_LABEL.plist"
@@ -90,7 +108,7 @@ write_supervisor_program() {
 ; 由 deploy.sh 生成（upgrade 幂等刷新）；手动: supervisorctl -c $SUP_CONF restart $SUP_PROG
 
 [program:$SUP_PROG]
-command=/usr/bin/python3 auth_server.py
+command=$PY auth_server.py
 directory=$APP_DIR
 environment=UL_APP_DIR="$APP_DIR",UL_BACKEND="mysql",PYTHONUNBUFFERED="1"
 autostart=true
@@ -156,7 +174,7 @@ post_code() {
 
 # 仅探测 TCP 端口是否可连（不依赖 curl）
 port_open() {
-  /usr/bin/python3 -c "
+  "$PY" -c "
 import socket,sys
 s=socket.socket(); s.settimeout(1.0)
 try:
@@ -178,17 +196,17 @@ detect_mysql() {
 }
 MYSQL_CLI=""
 
-# 确保系统 python3 具备运行依赖（launchd 使用 /usr/bin/python3）
+# 确保运行解释器（$PY，3.14）具备运行依赖
 ensure_python_deps() {
-  if ! /usr/bin/python3 -c "import pymysql" >/dev/null 2>&1; then
+  if ! "$PY" -c "import pymysql" >/dev/null 2>&1; then
     log "安装 python 依赖 pymysql（用户级）..."
-    /usr/bin/python3 -m pip install --user --quiet pymysql || die "pymysql 安装失败"
+    "$PY" -m pip install --user --quiet pymysql || die "pymysql 安装失败"
   fi
-  /usr/bin/python3 -c "import pymysql" >/dev/null 2>&1 || die "pymysql 仍不可用，请手动安装"
+  "$PY" -c "import pymysql" >/dev/null 2>&1 || die "pymysql 仍不可用，请手动安装"
   # pypdf 是「账单上传识别」的可选依赖（0.5.0）：缺失时功能降级提示，不阻塞部署
-  if ! /usr/bin/python3 -c "import pypdf" >/dev/null 2>&1; then
+  if ! "$PY" -c "import pypdf" >/dev/null 2>&1; then
     log "安装 python 可选依赖 pypdf（账单 PDF 识别）..."
-    /usr/bin/python3 -m pip install --user --quiet pypdf \
+    "$PY" -m pip install --user --quiet pypdf \
       || warn "pypdf 安装失败，网页上传 PDF 识别不可用（图片识别不受影响）"
   fi
 }
@@ -297,7 +315,7 @@ write_plist() {
     <key>Label</key><string>$LAUNCHD_LABEL</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/bin/python3</string>
+        <string>$PY</string>
         <string>$APP_DIR/auth_server.py</string>
     </array>
     <key>WorkingDirectory</key><string>$APP_DIR</string>
@@ -373,7 +391,7 @@ start_standalone() {
     (
       cd "$APP_DIR"
       UL_APP_DIR="$APP_DIR" UL_BACKEND=mysql \
-        nohup /usr/bin/python3 auth_server.py >> "$APP_DIR/auth_server.log" 2>&1 &
+        nohup "$PY" auth_server.py >> "$APP_DIR/auth_server.log" 2>&1 &
       echo $! > "$PIDFILE"
     )
     sleep 1
@@ -453,7 +471,7 @@ restart_service() {
       手工排查（在真实终端里执行，那里有 GUI 会话上下文）：
         launchctl bootstrap gui/\$UID \"$PLIST\"
       或前台运行看报错：
-        cd \"$APP_DIR\" && UL_APP_DIR=\"$APP_DIR\" UL_BACKEND=mysql /usr/bin/python3 auth_server.py
+        cd \"$APP_DIR\" && UL_APP_DIR=\"$APP_DIR\" UL_BACKEND=mysql \"$PY\" auth_server.py
       服务日志：$APP_DIR/auth_server.log"
 }
 
@@ -463,23 +481,30 @@ apply_schema() {
   mysql_app "$DB_NAME" < "$APP_DIR/db/schema.mysql.sql"
 }
 
+run_migration() {
+  # $1=脚本文件名（相对 db/migrations/） $2=说明
+  local mig="$APP_DIR/db/migrations/$1"
+  if [ ! -f "$mig" ]; then
+    log "跳过迁移（未找到 $1）"
+    return 0
+  fi
+  log "执行迁移: $1（$2）"
+  ( cd "$APP_DIR" && UL_BACKEND=mysql UL_APP_DIR="$APP_DIR" \
+      "$PY" "db/migrations/$1" ) || die "迁移失败（$1），请检查后重试（数据未被破坏）"
+}
+
 apply_migrations() {
   # 数据迁移脚本（全部幂等；建表之外的字段/数据变更靠这里补齐）
   # 说明：schema 只建缺失的表，不会给已有表加列或回填数据 —— 那类变更必须走迁移脚本。
-  # 新增迁移脚本时在这里登记，保持升级路径完整。
+  # 新增迁移脚本时在这里按时间顺序登记一行，保持升级路径完整。
   #
-  # ⚠️ 必须用 /usr/bin/python3 显式执行：PATH 里的 python3 可能是其他发行版
-  # （如 Homebrew / pyenv / 各类工具自带的解释器），未必装了 pymysql；
-  # 而 launchd 启动服务用的正是 /usr/bin/python3，迁移应与运行时环境一致。
-  local py=/usr/bin/python3
-  local mig="$APP_DIR/db/migrations/migrate_family_share.py"
-  if [ ! -f "$mig" ]; then
-    log "跳过迁移（未找到 migrate_family_share.py）"
-    return 0
-  fi
-  log "执行迁移: migrate_family_share（family_members 回填）"
-  ( cd "$APP_DIR" && UL_BACKEND=mysql UL_APP_DIR="$APP_DIR" \
-      "$py" "$mig" ) || die "迁移失败，请检查后重试（数据未被破坏）"
+  # ⚠️ 必须用 $PY（resolve_python 解析出的统一解释器）显式执行：PATH 里的 python3
+  # 可能是其他发行版（Homebrew / pyenv / 工具自带），未必装了 pymysql；
+  # 且服务托管用的正是同一解释器，迁移必须与运行时环境一致。
+  run_migration "migrate_family_share.py" "family_members 回填"
+  # 0.6.0：bill_tiers 子表 + base_amount/surcharge_amount/billing_mode 补列 + 历史 tier_detail 加价口径修正
+  run_migration "migrate_bill_tiers.py" "阶梯分档表与金额口径"
+  return 0
 }
 
 verify() {
@@ -554,7 +579,7 @@ run_unit_tests() {
     return 0
   fi
   log "后端层单元测试（test_db_backend）..."
-  ( cd "$APP_DIR" && /usr/bin/python3 "$t" ) \
+  ( cd "$APP_DIR" && "$PY" "$t" ) \
     || die "后端层单元测试未通过 —— 该版本不可发布"
 }
 
@@ -572,7 +597,7 @@ run_e2e() {
   fi
   log "端到端回归验证（临时数据，跑完自动清理）..."
   ( cd "$APP_DIR" && UL_BACKEND=mysql UL_APP_DIR="$APP_DIR" \
-      UL_REPO_DIR="$REPO_DIR" /usr/bin/python3 "$e2e" --no-server ) \
+      UL_REPO_DIR="$REPO_DIR" UL_PY="$PY" "$PY" "$e2e" --no-server ) \
     || die "端到端验证未通过 —— 该版本不可发布，请修复后再升级"
 }
 

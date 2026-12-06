@@ -153,6 +153,10 @@ def tool_add_bill(a):
             tier_remaining=a.get("tier_remaining"),
             year_usage=a.get("year_usage"),
             tier_detail=tier_detail,
+            base_amount=a.get("base_amount"),
+            surcharge_amount=a.get("surcharge_amount"),
+            billing_mode=a.get("billing_mode"),
+            tiers=a.get("tiers"),
             replace=bool(a.get("replace")),
             warn_sink=warns,
         )
@@ -178,6 +182,11 @@ def tool_add_bill(a):
             "current_tier": b.get("current_tier"),
             "tier_remaining": b.get("tier_remaining"),
             "year_usage": b.get("year_usage"),
+            # 0.6.0：金额口径与分档明细回读，便于调用方确认「加价没被丢进备注」
+            "base_amount": b.get("base_amount"),
+            "surcharge_amount": b.get("surcharge_amount"),
+            "billing_mode": b.get("billing_mode"),
+            "tiers": b.get("tiers") or [],
         }
         if warns:
             out["warnings"] = warns
@@ -194,7 +203,8 @@ def tool_list_bills(a):
             "water_fee", "sewage_fee", "peak_usage", "valley_usage",
             "peak_prev_reading", "peak_cur_reading",
             "valley_prev_reading", "valley_cur_reading",
-            "current_tier", "tier_remaining", "year_usage", "note", "image")
+            "current_tier", "tier_remaining", "year_usage", "note", "image",
+            "base_amount", "surcharge_amount", "billing_mode", "tiers")
     slim = [{k: r.get(k) for k in keep if k in r} for r in rows]
     return _ok(_dumps({"count": len(slim), "bills": slim},
                           ensure_ascii=False, indent=2))
@@ -227,9 +237,14 @@ def tool_update_bill(a):
     if bid is None:
         return _err("缺少必填参数 id")
     skip = {"id", "user", "type_for_lookup"}
+    # tiers 允许传 []（显式清空全部档位），因此不能按「非 None」过滤掉空列表
     fields = {k: v for k, v in a.items() if k not in skip and v is not None}
+    if "tiers" in a and a["tiers"] is not None:
+        fields["tiers"] = a["tiers"]
     if not fields:
         return _err("没有要更新的字段")
+    if isinstance(fields.get("tier_detail"), (dict, list)):
+        fields["tier_detail"] = _dumps(fields["tier_detail"], ensure_ascii=False)
     try:
         ok = U.update_bill(int(bid), user=user, btype=a.get("type_for_lookup"), **fields)
     except Exception as e:
@@ -238,8 +253,10 @@ def tool_update_bill(a):
         return _err(
             f"未更新 id={bid}：记录不存在、不属于 {user}，或 id 在多个费种表中冲突"
             f"（后者需传 type_for_lookup）")
-    return _ok(_dumps({"updated": True, "id": bid,
-                           "fields": sorted(fields)}, ensure_ascii=False))
+    out = {"updated": True, "id": bid, "fields": sorted(fields)}
+    if "tiers" in fields:
+        out["tier_count"] = len(fields["tiers"] or [])
+    return _ok(_dumps(out, ensure_ascii=False))
 
 
 def tool_delete_bill(a):
@@ -345,6 +362,45 @@ _TIER_PROPS = {
                                "省略/false=增量保留（默认）"},
 }
 
+# 0.6.0：阶梯分档结构化字段。金额口径拆成「基础费 + 加价」，
+# 二/三档加价不再只能写进 note 或 tier_detail 文本。
+_TIER_ARRAY_PROPS = {
+    "base_amount": {"type": "number",
+                    "description": "基础费（元）：未加价的按档基础金额。"
+                                   "省略时默认 = amount − surcharge_amount"},
+    "surcharge_amount": {"type": "number",
+                         "description": "阶梯加价合计（元）= Σ tiers[].surcharge_amount。"
+                                        "只传 tiers 时会自动求和"},
+    "billing_mode": {"type": "string", "enum": ["flat", "base", "surcharge"],
+                     "description": "计价方式：flat=无阶梯（基础费即总额）；"
+                                    "base=仅基础费；surcharge=含阶梯加价"},
+    "tiers": {
+        "type": "array",
+        "description": ("分档明细数组，一档一个元素（整组替换语义：传了就整体覆盖该账单的"
+                        "分档行，传 [] 表示清空）。元素字段见 items。"),
+        "items": {
+            "type": "object",
+            "properties": {
+                "tier_no": {"type": "integer", "description": "档序号 1/2/3"},
+                "tier_name": {"type": "string", "description": "档名，如「第一档」"},
+                "usage": {"type": "number", "description": "本档用量（水/气 m³，电 kWh）"},
+                "peak_usage": {"type": "number", "description": "本档峰电量（电）"},
+                "valley_usage": {"type": "number", "description": "本档谷电量（电）"},
+                "unit_price": {"type": "number", "description": "本档单价（水/气，加价口径）"},
+                "peak_price": {"type": "number", "description": "本档峰单价（电，加价口径，如二档 0.667）"},
+                "valley_price": {"type": "number", "description": "本档谷单价（电，加价口径，如二档 0.357）"},
+                "surcharge_unit": {"type": "number", "description": "本档加价单价（如二档 0.05）"},
+                "surcharge_amount": {"type": "number",
+                                     "description": "本档加价金额；省略时 = usage × surcharge_unit"},
+                "amount": {"type": "number",
+                           "description": "本档金额（含本档加价）；省略时按用量比例分基础费 + 加价"},
+                "source": {"type": "string",
+                           "description": "数据来源：bill（账单原文）/ calc（推算）/ manual"},
+            },
+        },
+    },
+}
+
 _SHARED_PROPS = {
     "family": {"type": "string", "description": "家庭名"},
     "month": {"type": "string", "description": "账期 YYYY-MM"},
@@ -355,10 +411,13 @@ TOOLS = [
         "name": "add_bill",
         "description": (
             "录入一笔账单（同家庭同月同类型为 upsert，重复录入会覆盖不产生重复行）。\n"
-            "金额不变式（必须自洽）：水 amount=water_fee+sewage_fee；"
+            "金额不变式优先用分档口径：amount = base_amount + surcharge_amount，"
+            "且 surcharge_amount = Σ tiers[].surcharge_amount；"
+            "未给分档数据时回退分项口径：水 amount=water_fee+sewage_fee；"
             "电 amount=peak_usage×peak_price+valley_usage×valley_price；"
             "气 amount=usage×unit_price。\n"
-            "档位四字段为强制记录项（阶梯计费），缺项请留空而非编造。"
+            "阶梯加价必须写进 tiers（surcharge_unit / surcharge_amount），"
+            "禁止只写在 note 里。档位四字段为强制记录项，缺项请留空而非编造。"
         ),
         "inputSchema": {
             "type": "object",
@@ -388,6 +447,7 @@ TOOLS = [
                 "valley_prev_reading": {"type": "number", "description": "谷上期示数（电）"},
                 "valley_cur_reading": {"type": "number", "description": "谷本期示数（电）"},
                 **_TIER_PROPS,
+                **_TIER_ARRAY_PROPS,
             },
             "required": ["family", "month", "type", "usage", "amount"],
         },
@@ -431,7 +491,9 @@ TOOLS = [
     {
         "name": "update_bill",
         "description": (
-            "按 id 修改账单的部分字段。\n"
+            "按 id 修改账单的部分字段（增量更新，只改传了的字段）。\n"
+            "传 tiers 即为「整组替换」该账单的分档行（传 [] 清空），"
+            "不必先 replace 整单；只改单档加价时也请整组回传，避免档位错位。\n"
             "⚠️ 三张 bills 表 id 空间独立，同一 id 可能同时存在于多个费种表；"
             "此时必须传 type_for_lookup 消歧，否则会拒绝执行。"
         ),
@@ -448,6 +510,7 @@ TOOLS = [
                 "note": {"type": "string"},
                 "image": {"type": "string"},
                 **_TIER_PROPS,
+                **_TIER_ARRAY_PROPS,
                 "user": {"type": "string"},
             },
             "required": ["id"],

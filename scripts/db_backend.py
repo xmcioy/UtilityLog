@@ -37,7 +37,11 @@ def get_backend():
         return env
     try:
         cfg = json.loads(Path(db_config_path()).read_text(encoding="utf-8"))
-        b = str(cfg.get("mysql", cfg).get("backend", "")).strip().lower()
+        # backend 可能是顶层字段，也可能写在 mysql 段内（0.6.0 修复：此前只读 mysql 段导致静默回退）
+        raw = cfg.get("backend")
+        if raw in (None, ""):
+            raw = (cfg.get("mysql") or {}).get("backend", "")
+        b = str(raw).strip().lower()
         if b in ("sqlite", "mysql"):
             return b
     except Exception:
@@ -187,7 +191,50 @@ REQUIRED_TABLES = {
     "users", "families",
     "bills_water", "bills_electric", "bills_gas",
     "api_tokens", "user_settings",
+    # 0.6.0：阶梯分档子表。加入必需表清单后，旧库首次连接就会补建，
+    # 否则老库升级后 add_bill 写分档会直接撞 "no such table: bill_tiers"。
+    "bill_tiers",
 }
+
+# 0.6.0 新增列（旧库补列用；只增不删，绝不改已有列）
+ADDED_COLUMNS = {
+    "base_amount": "REAL",
+    "surcharge_amount": "REAL",
+    "billing_mode": "TEXT",
+}
+
+
+def _table_columns(conn, table):
+    """返回表当前列名集合（SQLite: PRAGMA；MySQL: SHOW COLUMNS）"""
+    if get_backend() == "mysql":
+        rows = conn.execute(f"SHOW COLUMNS FROM {table}").fetchall()
+        return {list(r.values())[0] for r in rows}
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {r[1] for r in rows}
+
+
+def ensure_added_columns(conn):
+    """给三张 bills 表补齐 0.6.0 新增列（幂等）。
+
+    schema.sql 是 CREATE TABLE IF NOT EXISTS，对已存在的表不生效，
+    所以旧库必须先 ALTER TABLE 才能写入新列。这里与 db/migrations 的迁移脚本
+    双重保障：迁移脚本负责「显式、可审计的一次性升级」，这里负责「兜底自愈」
+    （例如换了新库路径、或迁移脚本漏跑）。
+    """
+    for table in ("bills_water", "bills_electric", "bills_gas"):
+        try:
+            cols = _table_columns(conn, table)
+        except Exception:
+            continue  # 表不存在时交给 schema 脚本创建
+        for col, coltype in ADDED_COLUMNS.items():
+            if col in cols:
+                continue
+            if get_backend() == "mysql":
+                ddl = f"ALTER TABLE {table} ADD COLUMN {col} DOUBLE NULL"
+            else:
+                ddl = f"ALTER TABLE {table} ADD COLUMN {col} {coltype}"
+            conn.execute(ddl)
+    conn.commit()
 
 # 进程内「表已就绪」缓存，避免每次连接都做一次建表检测
 # （MySQL 的 SHOW TABLES 是网络往返，在请求热路径上代价明显）
@@ -239,12 +286,15 @@ def ensure_schema(conn):
         tables = {r[0] for r in cur.fetchall()}
         missing = not REQUIRED_TABLES.issubset(tables)
     if not missing:
+        # 表齐全但可能是旧版本库（缺 0.6.0 的 base_amount 等列），补列后再生效缓存
+        ensure_added_columns(conn)
         _SCHEMA_OK.add(key)
         return
     schema = schema_file_path()
     if not schema.exists():
         raise FileNotFoundError(f"schema file not found: {schema}")
     conn.executescript(schema.read_text(encoding="utf-8"))
+    ensure_added_columns(conn)
     _SCHEMA_OK.add(key)
 
 

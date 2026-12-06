@@ -22,7 +22,7 @@ from pathlib import Path
 
 import db_backend
 
-__version__ = "0.5.5"
+__version__ = "0.6.0"
 
 APP_DIR = db_backend.resolve_app_dir()
 DB_PATH = os.environ.get("UL_DB", str(APP_DIR / "data" / "utility.db"))
@@ -337,14 +337,17 @@ TABLE_BY_TYPE = {
 # 各表可写字段集合（不含 id / family_id / user_id / bill_month / created_at）
 TABLE_FIELDS = {
     "water": ["usage", "usage_unit", "prev_reading", "cur_reading", "water_unit_price",
-              "sewage_unit_price", "water_fee", "sewage_fee", "amount", "bill_date",
+              "sewage_unit_price", "water_fee", "sewage_fee", "base_amount",
+              "surcharge_amount", "billing_mode", "amount", "bill_date",
               "image", "note", "current_tier", "tier_remaining", "year_usage", "tier_detail"],
     "electric": ["usage", "usage_unit", "prev_reading", "cur_reading", "unit_price",
                  "peak_prev_reading", "peak_cur_reading", "valley_prev_reading",
                  "valley_cur_reading", "peak_usage", "peak_price", "valley_usage",
-                 "valley_price", "amount", "bill_date", "image", "note", "current_tier",
+                 "valley_price", "base_amount", "surcharge_amount", "billing_mode",
+                 "amount", "bill_date", "image", "note", "current_tier",
                  "tier_remaining", "year_usage", "tier_detail"],
     "gas": ["usage", "usage_unit", "prev_reading", "cur_reading", "unit_price",
+            "base_amount", "surcharge_amount", "billing_mode",
             "amount", "bill_date", "image", "note", "current_tier", "tier_remaining",
             "year_usage", "tier_detail"],
 }
@@ -416,6 +419,209 @@ def _norm_tier_detail(v):
     return json.dumps(v, ensure_ascii=False)
 
 
+# ---------------------------------------------------------------------------
+# 阶梯分档明细（bill_tiers，0.6.0）
+#
+# 设计要点：加价必须可结构化统计，不能只写在 note / tier_detail 文本里。
+# 三张 bills 表的 id 空间各自独立，因此子表必须用 (bill_type, bill_id) 定位。
+# ---------------------------------------------------------------------------
+TIER_FIELDS = ["bill_type", "bill_id", "tier_no", "tier_name", "usage",
+               "peak_usage", "valley_usage", "unit_price", "peak_price",
+               "valley_price", "surcharge_unit", "surcharge_amount", "amount", "source"]
+
+
+def _as_float(v, field):
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        raise ValueError(f"tiers.{field} 必须是数字，收到 {v!r}")
+
+
+def normalize_tiers(tiers):
+    """把 tiers（list[dict] / JSON 字符串 / None）规范化为 list[dict]。
+
+    规则：
+      - [] 合法，表示「清空分档」（整组替换语义）
+      - 每档必须有 tier_no；tier_name 缺省按序号生成
+      - surcharge_amount 缺省且已知 surcharge_unit + 用量时自动相乘
+      - amount 缺省时按「本档执行单价 × 用量 + 加价」推算
+    返回的每档都含 TIER_FIELDS 全部键（缺失为 None），方便直接落库。
+    """
+    if tiers is None:
+        return None
+    if isinstance(tiers, str):
+        s = tiers.strip()
+        if not s:
+            return None
+        try:
+            tiers = json.loads(s)
+        except Exception:
+            raise ValueError("tiers 不是合法 JSON")
+    if isinstance(tiers, dict):
+        tiers = [tiers]
+    if not isinstance(tiers, (list, tuple)):
+        raise ValueError("tiers 必须是数组（每档一个对象）")
+    out = []
+    seen = set()
+    for item in tiers:
+        if not isinstance(item, dict):
+            raise ValueError("tiers 的每个元素必须是对象")
+        no = item.get("tier_no")
+        if no is None:
+            raise ValueError("tiers 每档必须给出 tier_no")
+        try:
+            no = int(no)
+        except (TypeError, ValueError):
+            raise ValueError(f"tiers.tier_no 必须是整数，收到 {no!r}")
+        if no in seen:
+            raise ValueError(f"tiers.tier_no 重复：{no}")
+        seen.add(no)
+        row = {
+            "tier_no": no,
+            "tier_name": item.get("tier_name") or _TIER_NAMES.get(no, f"第{no}档"),
+            "usage": _as_float(item.get("usage"), "usage"),
+            "peak_usage": _as_float(item.get("peak_usage"), "peak_usage"),
+            "valley_usage": _as_float(item.get("valley_usage"), "valley_usage"),
+            "unit_price": _as_float(item.get("unit_price"), "unit_price"),
+            "peak_price": _as_float(item.get("peak_price"), "peak_price"),
+            "valley_price": _as_float(item.get("valley_price"), "valley_price"),
+            "surcharge_unit": _as_float(item.get("surcharge_unit"), "surcharge_unit"),
+            "surcharge_amount": _as_float(item.get("surcharge_amount"), "surcharge_amount"),
+            "amount": _as_float(item.get("amount"), "amount"),
+            "source": (str(item.get("source")).strip() or "bill") if item.get("source") else "bill",
+        }
+        # 用量：优先显式 usage；电费可由峰谷相加
+        if row["usage"] is None and (row["peak_usage"] is not None or row["valley_usage"] is not None):
+            row["usage"] = (row["peak_usage"] or 0.0) + (row["valley_usage"] or 0.0)
+        # 加价金额：单价 × 用量（水/气用 usage；电费按峰谷合计，即 usage）
+        if row["surcharge_amount"] is None and row["surcharge_unit"] is not None:
+            basis = row["usage"]
+            if basis is not None:
+                row["surcharge_amount"] = round(row["surcharge_unit"] * basis, 2)
+        # 本档金额：峰谷拆分优先，否则 单价×用量；再加加价
+        if row["amount"] is None:
+            base = None
+            if (row["peak_usage"] is not None and row["peak_price"] is not None) or \
+               (row["valley_usage"] is not None and row["valley_price"] is not None):
+                base = (row["peak_usage"] or 0.0) * (row["peak_price"] or 0.0) + \
+                       (row["valley_usage"] or 0.0) * (row["valley_price"] or 0.0)
+            elif row["usage"] is not None and row["unit_price"] is not None:
+                base = row["usage"] * row["unit_price"]
+            if base is not None:
+                row["amount"] = round(base + (row["surcharge_amount"] or 0.0), 2)
+        out.append(row)
+    out.sort(key=lambda r: r["tier_no"])
+    return out
+
+
+_TIER_NAMES = {1: "第一档", 2: "第二档", 3: "第三档", 4: "第四档", 5: "第五档"}
+
+
+def _tiers_for(conn, btype, bid):
+    """读取某账单的全部档位（按 tier_no 升序），返回 list[dict]"""
+    rows = conn.execute(
+        "SELECT * FROM bill_tiers WHERE bill_type=? AND bill_id=? ORDER BY tier_no",
+        (btype, bid)).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        for k, v in d.items():
+            if isinstance(v, datetime):
+                d[k] = v.isoformat(sep=" ", timespec="seconds")
+        out.append(d)
+    return out
+
+
+def load_bill_tiers(bid, btype=None, conn=None):
+    """对外读取接口：未指定 btype 时按三表探测（id 跨表冲突则返回空）。
+
+    MCP / 网页回读用；返回 [] 表示该账单没有分档数据。
+    """
+    own = conn is None
+    c = conn or get_conn()
+    try:
+        types = (btype,) if btype else VALID_TYPES
+        if btype is None:
+            hits = [t for t in types
+                    if c.execute("SELECT 1 FROM bill_tiers WHERE bill_type=? AND bill_id=?"
+                                 " LIMIT 1", (t, bid)).fetchone()]
+            if len(hits) != 1:
+                return []
+            types = (hits[0],)
+        return _tiers_for(c, types[0], bid)
+    finally:
+        if own:
+            c.close()
+
+
+def _tier_surcharge_sum(tiers):
+    if not tiers:
+        return None
+    return round(sum(float(t.get("surcharge_amount") or 0.0) for t in tiers), 2)
+
+
+def _save_bill_tiers(conn, btype, bid, tiers):
+    """整组替换某账单的档位（先删后插），返回写入条数。"""
+    conn.execute("DELETE FROM bill_tiers WHERE bill_type=? AND bill_id=?", (btype, bid))
+    n = 0
+    for t in tiers or []:
+        vals = [btype, bid] + [t.get(k) for k in TIER_FIELDS[2:]]
+        conn.execute(
+            f"INSERT INTO bill_tiers({', '.join(TIER_FIELDS)}) "
+            f"VALUES ({', '.join('?' for _ in TIER_FIELDS)})", vals)
+        n += 1
+    return n
+
+
+# ---------------------------------------------------------------------------
+# CLI 辅助（0.6.0）
+# ---------------------------------------------------------------------------
+BILLING_MODES = ("flat", "base", "surcharge")
+
+
+class _UnsetType:
+    """「未传」哨兵：区分「没给 tiers」与「显式传 [] 清空分档」。
+
+    用 None 表达未传会吞掉「清空」语义，用 [] 表达未传会误删历史分档，
+    因此必须用独立哨兵（update 场景下二者后果完全不同）。
+    """
+
+    __slots__ = ()
+
+    def __repr__(self):
+        return "UNSET"
+
+
+UNSET = _UnsetType()
+
+
+def _tiers_arg(a, allow_empty=False):
+    """从 CLI 参数取 tiers 原始文本：--tiers 或 --tiers-file（- 表示 stdin）。
+
+    返回 UNSET 表示「本次未涉及分档」，交由上层决定是否保留原档位。
+    """
+    raw = None
+    path = getattr(a, "tiers_file", None)
+    if path:
+        if getattr(a, "tiers", None):
+            print("warning: 同时给了 --tiers 与 --tiers-file，按 --tiers-file 处理")
+        try:
+            if path == "-":
+                raw = sys.stdin.read()
+            else:
+                raw = Path(path).expanduser().read_text(encoding="utf-8")
+        except OSError as e:
+            print(f"error: 读取 tiers 文件失败: {e}")
+            sys.exit(1)
+    elif getattr(a, "tiers", None) is not None:
+        raw = a.tiers
+    if raw is None:
+        return UNSET
+    return raw
+
+
 def family_name_exists_elsewhere(name, user):
     """判断是否存在同名家庭，但当前用户不可见（即未共享给他）。
 
@@ -436,12 +642,17 @@ def family_name_exists_elsewhere(name, user):
         conn.close()
 
 
-def _amount_invariant_ok(btype, row):
-    """校验「总价 = 分项之和」；信息不足返回 None（无法判定，不误报）。
+def _amount_invariant_ok(btype, row, surcharge_sum=None, tier_count=0):
+    """校验金额不变式；信息不足返回 None（无法判定，不误报）。
 
-    这是项目的核心不变式（用户反复强调），但 upsert 的两种语义都可能破坏它：
-    增量保留时「旧分项 + 新总额」会不自洽，全量覆盖时分项被清空也谈不上自洽。
-    因此在保存后拿落库值复算一次，不自洽就明确告警（0.5.2）。
+    0.6.0 起两级不变式：
+      1) amount = base_amount + surcharge_amount
+      2) surcharge_amount = Σ bill_tiers.surcharge_amount（仅当存在 tiers）
+    两条都成立才算通过；无 tiers 且 base/surcharge 未填时回退 0.5.x 的旧规则
+    （水 = 水费+污水费、电 = 峰×峰价+谷×谷价、气 = 用量×单价），以兼容历史行。
+
+    「有 base/surcharge 但没有 tiers」也按第 1 条校验：这正是不分档但记了
+    基础费与加价的场景（如仅收一次固定加价），必须同样自洽。
     """
     def num(k):
         try:
@@ -453,6 +664,22 @@ def _amount_invariant_ok(btype, row):
     amount = num("amount")
     if amount is None:
         return None
+    base = num("base_amount")
+    sur = num("surcharge_amount")
+    if tier_count:
+        if base is None:
+            return None
+        eff_sur = sur if sur is not None else surcharge_sum
+        if eff_sur is None:
+            return None
+        if abs((base + eff_sur) - amount) > 0.01:
+            return False
+        if surcharge_sum is not None and abs(eff_sur - surcharge_sum) > 0.01:
+            return False
+        return True
+    if base is not None and sur is not None:
+        return abs((base + sur) - amount) <= 0.01
+    # ---- 历史行回退：旧口径按分项复算 ----
     if btype == "water":
         wf, sf = num("water_fee"), num("sewage_fee")
         if wf is None or sf is None:
@@ -473,9 +700,9 @@ def _amount_invariant_ok(btype, row):
 
 
 _INVARIANT_HINT = {
-    "water": "水费金额 + 污水费金额",
-    "electric": "峰电量×峰单价 + 谷电量×谷单价",
-    "gas": "用量 × 单价",
+    "water": "基础费 base_amount + 阶梯加价 surcharge_amount（无分档时：水费金额 + 污水费金额）",
+    "electric": "基础费 base_amount + 阶梯加价 surcharge_amount（无分档时：峰电量×峰单价 + 谷电量×谷单价）",
+    "gas": "基础费 base_amount + 阶梯加价 surcharge_amount（无分档时：用量 × 单价）",
 }
 
 
@@ -487,7 +714,9 @@ def add_bill(family, month, btype, usage, amount, user=None, bill_date=None, ima
              peak_prev_reading=None, peak_cur_reading=None,
              valley_prev_reading=None, valley_cur_reading=None,
              current_tier=None, tier_remaining=None, year_usage=None, tier_detail=None,
-             water_fee=None, sewage_fee=None, replace=False, warn_sink=None):
+             water_fee=None, sewage_fee=None,
+             base_amount=None, surcharge_amount=None, billing_mode=None, tiers=None,
+             replace=False, warn_sink=None):
     uid = require_user(user, "add")
     fid = family_id_by_name(family, user)
     if fid is None:
@@ -506,11 +735,31 @@ def add_bill(family, month, btype, usage, amount, user=None, bill_date=None, ima
     # 兼容旧参数：sewage_price -> sewage_unit_price
     if sewage_unit_price is None and sewage_price is not None:
         sewage_unit_price = sewage_price
+    # 阶梯分档：先规范化（[] 表示显式清空），再按分档回推金额字段，
+    # 保证「录入即自洽」——否则用户只给 tiers 时 amount 与 base/surcharge 无从对上。
+    if tiers is UNSET:
+        tiers = None
+    try:
+        tiers = normalize_tiers(tiers)
+    except ValueError as e:
+        print(f"error: {e}")
+        sys.exit(1)
+    if tiers is not None:
+        surcharge_sum = _tier_surcharge_sum(tiers)
+        if surcharge_amount is None and surcharge_sum is not None:
+            surcharge_amount = surcharge_sum
+        if base_amount is None and amount is not None and surcharge_amount is not None:
+            base_amount = round(float(amount) - float(surcharge_amount), 2)
+        if billing_mode is None:
+            billing_mode = "surcharge" if (surcharge_amount or 0) > 0 else ("base" if tiers else "flat")
     fields = {
         "usage": usage,
         "usage_unit": "m³" if btype in ("water", "gas") else "kWh",
         "prev_reading": prev_reading,
         "cur_reading": cur_reading,
+        "base_amount": base_amount,
+        "surcharge_amount": surcharge_amount,
+        "billing_mode": billing_mode,
         "amount": amount,
         "bill_date": bill_date,
         "image": image,
@@ -548,14 +797,21 @@ def add_bill(family, month, btype, usage, amount, user=None, bill_date=None, ima
     conn = get_conn()
     try:
         conn.execute(sql, [fid, uid, month] + vals)
-        conn.commit()
         row = conn.execute(
             f"SELECT * FROM {table} WHERE family_id=? AND bill_month=? AND user_id=?",
             (fid, month, uid)).fetchone()
-        print(f"bill saved: user={user} family={family} month={month} type={btype} usage={usage} amount={amount} id={row['id']} (upsert)")
-        # 总价 = 分项之和 校验（0.5.2）：用落库后的真实值复算，不自洽则告警而非静默
-        if _amount_invariant_ok(btype, row) is False:
-            msg = (f"amount={row['amount']} 与分项之和不自洽（应为 {_INVARIANT_HINT[btype]}）。"
+        # 分档整组替换（先删后插）。必须与主表同事务提交：
+        # 半途失败时不能留下「主表已改、子表还是旧档位」的错配。
+        if tiers is not None:
+            _save_bill_tiers(conn, btype, row["id"], tiers)
+        conn.commit()
+        print(f"bill saved: user={user} family={family} month={month} type={btype} "
+              f"usage={usage} amount={amount} id={row['id']} (upsert)")
+        tier_rows = _tiers_for(conn, btype, row["id"])
+        # 金额不变式校验（0.6.0）：用落库后的真实值 + 子表加价合计复算，不自洽则告警
+        if _amount_invariant_ok(btype, row, _tier_surcharge_sum(tier_rows), len(tier_rows)) is False:
+            msg = (f"amount={row['amount']} 与 base_amount+surcharge_amount"
+                   f"（或分档加价合计）不自洽（应为 {_INVARIANT_HINT[btype]}）。"
                    f"重复录入未传的字段默认保留旧值；如需整单覆盖请加 --replace")
             print(f"warning: {msg}")
             # warn_sink 供 MCP 层收集告警：MCP 的 stdout 被重定向到 stderr，
@@ -569,11 +825,15 @@ def add_bill(family, month, btype, usage, amount, user=None, bill_date=None, ima
         conn.close()
 
 
-def update_bill(bid, user=None, btype=None, **fields):
+def update_bill(bid, user=None, btype=None, warn_sink=None, **fields):
     """修改账单字段。返回 True 表示成功，False 表示未改动（不存在/歧义/无字段）。
 
     返回值供 MCP 层与脚本判断真实结果 —— 早期版本只 print 不返回，
     导致上层无法区分「成功」与「静默失败」（假成功）。
+
+    0.6.0：新增 tiers 整组替换（传 [] 表示清空分档）。此前要改一个档位金额
+    必须整单 replace，容易把未传字段清空；现在只需给 tiers，主表金额自动补齐
+    为 base_amount = amount - Σ加价、surcharge_amount = Σ加价，保持不变式成立。
     """
     # 兼容旧参数名
     if "sewage_price" in fields and fields.get("sewage_unit_price") is None:
@@ -585,6 +845,17 @@ def update_bill(bid, user=None, btype=None, **fields):
     if "type" in fields:
         print("type cannot be changed (bill routed by table); ignoring")
         fields.pop("type", None)
+    # tiers 不属于 bills 表列，必须先摘出来（否则会被白名单过滤掉，静默失效）
+    if fields.get("tiers") is UNSET:
+        fields.pop("tiers")
+    tiers_provided = "tiers" in fields
+    tiers = fields.pop("tiers", None)
+    if tiers_provided:
+        try:
+            tiers = normalize_tiers(tiers) or []
+        except ValueError as e:
+            print(f"error: {e}")
+            return False
     # 账期字段改名后需纳入可写白名单
     allowed = set(TABLE_FIELDS.get(btype, [])) | {"bill_month"}
     # 校验操作者存在，避免 user_id=NULL 导致静默无操作
@@ -600,6 +871,24 @@ def update_bill(bid, user=None, btype=None, **fields):
         return False
     btype = "water" if table == "bills_water" else ("electric" if table == "bills_electric" else "gas")
     allowed = set(TABLE_FIELDS[btype]) | {"bill_month"}
+
+    def _cur(col):
+        try:
+            return row[col]
+        except Exception:
+            return None
+
+    if tiers_provided:
+        tier_sum = _tier_surcharge_sum(tiers) or 0.0
+        if "surcharge_amount" not in fields:
+            fields["surcharge_amount"] = tier_sum
+        if "base_amount" not in fields:
+            amt = fields.get("amount", _cur("amount"))
+            if amt is not None:
+                fields["base_amount"] = round(float(amt) - float(tier_sum), 2)
+        if "billing_mode" not in fields:
+            fields["billing_mode"] = "surcharge" if tier_sum > 0 else "flat"
+
     sets = []
     vals = []
     for k, v in fields.items():
@@ -610,7 +899,7 @@ def update_bill(bid, user=None, btype=None, **fields):
                     continue
             sets.append(f"{k}=?")
             vals.append(v)
-    if not sets:
+    if not sets and not tiers_provided:
         print("no fields to update")
         return False
     fam_ids = visible_family_ids(user)
@@ -619,15 +908,36 @@ def update_bill(bid, user=None, btype=None, **fields):
         return False
     in_sql, in_args = _in_clause(fam_ids)
     conn = get_conn()
-    cur = conn.execute(
-        f"UPDATE {table} SET {', '.join(sets)} WHERE id=? AND family_id IN {in_sql}",
-        vals + [bid] + in_args)
-    conn.commit()
-    conn.close()
-    if cur.rowcount == 0:
-        print(f"bill {bid} not found or not accessible by user '{user}'")
+    try:
+        if sets:
+            conn.execute(
+                f"UPDATE {table} SET {', '.join(sets)} WHERE id=? AND family_id IN {in_sql}",
+                vals + [bid] + in_args)
+        if tiers_provided:
+            _save_bill_tiers(conn, btype, bid, tiers)
+        conn.commit()
+        if sets:
+            changed = conn.execute(
+                f"SELECT 1 FROM {table} WHERE id=? AND family_id IN {in_sql}",
+                [bid] + in_args).fetchone()
+            if changed is None:
+                print(f"bill {bid} not found or not accessible by user '{user}'")
+                return False
+        new_row = conn.execute(f"SELECT * FROM {table} WHERE id=?", (bid,)).fetchone()
+        tier_rows = _tiers_for(conn, btype, bid)
+    finally:
+        conn.close()
+    if new_row is None:
+        print(f"bill {bid} not found")
         return False
-    print(f"bill {bid} updated ({btype}) by {user}")
+    print(f"bill {bid} updated ({btype}) by {user}"
+          + (f"；分档 {len(tier_rows)} 档" if tiers_provided else ""))
+    if _amount_invariant_ok(btype, new_row, _tier_surcharge_sum(tier_rows), len(tier_rows)) is False:
+        msg = (f"amount={new_row['amount']} 与 base_amount+surcharge_amount"
+               f"（或分档加价合计）不自洽（应为 {_INVARIANT_HINT[btype]}）")
+        print(f"warning: {msg}")
+        if warn_sink is not None:
+            warn_sink.append(msg)
     return True
 
 
@@ -653,11 +963,18 @@ def delete_bill(bid, user=None, btype=None):
         return False
     in_sql, in_args = _in_clause(fam_ids)
     conn = get_conn()
-    cur = conn.execute(
-        f"DELETE FROM {table} WHERE id=? AND family_id IN {in_sql}",
-        [bid] + in_args)
-    conn.commit()
-    conn.close()
+    try:
+        cur = conn.execute(
+            f"DELETE FROM {table} WHERE id=? AND family_id IN {in_sql}",
+            [bid] + in_args)
+        # 子表无外键级联（三表 id 空间独立，无法建单一外键），必须显式清理，
+        # 否则删单后 bill_tiers 残留孤儿档位，会被下次同 id 新单误读。
+        if cur.rowcount:
+            conn.execute("DELETE FROM bill_tiers WHERE bill_type=? AND bill_id=?",
+                         (btype, bid))
+        conn.commit()
+    finally:
+        conn.close()
     if cur.rowcount == 0:
         print(f"bill {bid} not found or not accessible by user '{user}'")
         return False
@@ -693,6 +1010,7 @@ def _bill_type_candidates(bid, user=None):
 UNION_COLS = """
     SELECT n.id, n.family_id, f.name AS family, n.user_id, n.bill_month AS month,
            'water' AS type, n.usage, n.usage_unit, n.amount,
+           n.base_amount, n.surcharge_amount, n.billing_mode,
            NULL AS unit_price, n.water_unit_price, n.sewage_unit_price,
            n.water_fee, n.sewage_fee,
            n.prev_reading, n.cur_reading,
@@ -706,6 +1024,7 @@ UNION_COLS = """
     UNION ALL
     SELECT n.id, n.family_id, f.name AS family, n.user_id, n.bill_month AS month,
            'electric' AS type, n.usage, n.usage_unit, n.amount,
+           n.base_amount, n.surcharge_amount, n.billing_mode,
            n.unit_price, NULL, NULL, NULL, NULL,
            n.prev_reading, n.cur_reading,
            n.peak_usage, n.peak_price, n.valley_usage, n.valley_price,
@@ -718,6 +1037,7 @@ UNION_COLS = """
     UNION ALL
     SELECT n.id, n.family_id, f.name AS family, n.user_id, n.bill_month AS month,
            'gas' AS type, n.usage, n.usage_unit, n.amount,
+           n.base_amount, n.surcharge_amount, n.billing_mode,
            n.unit_price, NULL, NULL, NULL, NULL,
            n.prev_reading, n.cur_reading,
            NULL AS peak_usage, NULL AS peak_price, NULL AS valley_usage, NULL AS valley_price,
@@ -745,7 +1065,6 @@ def query_bills(user, where="", args=(), order="month DESC, type, id DESC"):
     sql = (f"SELECT * FROM ({UNION_COLS}) AS u WHERE family_id IN {in_sql} {where} "
            f"ORDER BY {order}")
     rows = conn.execute(sql, in_args + list(args)).fetchall()
-    conn.close()
     # MySQL DATETIME 返回 datetime 对象，统一转 ISO 字符串保证 JSON 可序列化
     out = []
     for r in rows:
@@ -754,6 +1073,28 @@ def query_bills(user, where="", args=(), order="month DESC, type, id DESC"):
             if isinstance(v, datetime):
                 d[k] = v.isoformat(sep=" ", timespec="seconds")
         out.append(d)
+    # 分档明细：按费种批量查（避免 N+1；SQLite 变量上限 999 故分片 500）
+    by_type = {}
+    for d in out:
+        by_type.setdefault(d["type"], []).append(d)
+    for btype, group in by_type.items():
+        ids = [d["id"] for d in group]
+        tiers_map = {}
+        for i in range(0, len(ids), 500):
+            sub_sql, sub_args = _in_clause(ids[i:i + 500])
+            for t in conn.execute(
+                    f"SELECT * FROM bill_tiers WHERE bill_type=? AND bill_id IN {sub_sql} "
+                    f"ORDER BY tier_no", [btype] + sub_args).fetchall():
+                td = dict(t)
+                for k, v in td.items():
+                    if isinstance(v, datetime):
+                        td[k] = v.isoformat(sep=" ", timespec="seconds")
+                tiers_map.setdefault(td["bill_id"], []).append(td)
+        for d in group:
+            tiers = tiers_map.get(d["id"], [])
+            d["tiers"] = tiers
+            d["tier_surcharge_total"] = _tier_surcharge_sum(tiers) if tiers else None
+    conn.close()
     return out
 
 
@@ -879,6 +1220,16 @@ def main():
     p_add.add_argument("--year-usage", dest="year_usage", type=float, default=None, help="年累计用量")
     p_add.add_argument("--tier-detail", dest="tier_detail", default=None,
                        help="档位明细（JSON 字符串或纯文本）")
+    p_add.add_argument("--base-amount", dest="base_amount", type=float, default=None,
+                       help="基础费（不含阶梯加价）；amount = base_amount + surcharge_amount")
+    p_add.add_argument("--surcharge-amount", dest="surcharge_amount", type=float, default=None,
+                       help="阶梯加价合计；应等于 tiers 各档 surcharge_amount 之和")
+    p_add.add_argument("--billing-mode", dest="billing_mode", default=None,
+                       choices=BILLING_MODES, help="计费模式：flat/base/surcharge")
+    p_add.add_argument("--tiers", default=None,
+                       help='阶梯分档 JSON 数组，如 \'[{"tier_no":1,"usage":66,"surcharge_unit":0,"peak_price":0.617}]\'')
+    p_add.add_argument("--tiers-file", dest="tiers_file", default=None,
+                       help="从文件读取 tiers JSON（长数组时避免 shell 转义地狱，用 - 表示 stdin）")
     p_add.add_argument("--replace", action="store_true",
                        help="全量覆盖：未传的字段一律清空。"
                             "默认增量保留（只覆盖本次传入字段，未传的保留旧值）")
@@ -901,6 +1252,10 @@ def main():
                                                year_usage=a.year_usage,
                                                tier_detail=a.tier_detail,
                                                water_fee=a.water_fee, sewage_fee=a.sewage_fee,
+                                               base_amount=a.base_amount,
+                                               surcharge_amount=a.surcharge_amount,
+                                               billing_mode=a.billing_mode,
+                                               tiers=_tiers_arg(a),
                                                replace=a.replace))
 
     p_up = sub.add_parser("update")
@@ -934,6 +1289,16 @@ def main():
     p_up.add_argument("--tier-remaining", dest="tier_remaining", type=float, default=None, help="本档剩余量")
     p_up.add_argument("--year-usage", dest="year_usage", type=float, default=None, help="年累计用量")
     p_up.add_argument("--tier-detail", dest="tier_detail", default=None, help="档位明细（JSON 字符串或纯文本）")
+    p_up.add_argument("--base-amount", dest="base_amount", type=float, default=None,
+                      help="基础费（不含阶梯加价）")
+    p_up.add_argument("--surcharge-amount", dest="surcharge_amount", type=float, default=None,
+                      help="阶梯加价合计（= tiers 各档 surcharge_amount 之和）")
+    p_up.add_argument("--billing-mode", dest="billing_mode", default=None,
+                      choices=BILLING_MODES, help="计费模式：flat/base/surcharge")
+    p_up.add_argument("--tiers", default=None,
+                      help="阶梯分档 JSON 数组（整组替换；传 [] 清空分档）")
+    p_up.add_argument("--tiers-file", dest="tiers_file", default=None,
+                      help="从文件读取 tiers JSON（- 表示 stdin）")
     p_up.set_defaults(func=lambda a: update_bill(
         a.id, user=a.user, btype=a.type, month=a.month, usage=a.usage, usage_unit=a.usage_unit,
         prev_reading=a.prev_reading, cur_reading=a.cur_reading, unit_price=a.unit_price,
@@ -945,7 +1310,9 @@ def main():
         amount=a.amount, bill_date=a.bill_date, image=a.image, note=a.note,
         current_tier=a.current_tier, tier_remaining=a.tier_remaining,
         year_usage=a.year_usage, tier_detail=a.tier_detail,
-        water_fee=a.water_fee, sewage_fee=a.sewage_fee))
+        water_fee=a.water_fee, sewage_fee=a.sewage_fee,
+        base_amount=a.base_amount, surcharge_amount=a.surcharge_amount,
+        billing_mode=a.billing_mode, tiers=_tiers_arg(a, allow_empty=True)))
 
     p_del = sub.add_parser("delete")
     p_del.add_argument("id", type=int)

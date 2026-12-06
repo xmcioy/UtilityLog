@@ -28,6 +28,20 @@ PIDFILE="$APP_DIR/.auth_server.pid"
 SUP_CONF="${UL_SUPERVISOR_CONF:-$HOME/myapp/supervisor/supervisord.conf}"
 SUP_PROG="utilitylog"
 
+# Python 解释器（与 deploy.sh 同一策略：统一 3.14，回退系统 python3）
+resolve_python() {
+  local p
+  if [ -n "${UL_PYTHON:-}" ]; then printf '%s' "$UL_PYTHON"; return 0; fi
+  for p in "$HOME"/.local/share/uv/python/cpython-3.14.7-macos-*/bin/python3.14 \
+           "$HOME"/.local/share/uv/python/cpython-3.14-macos-*/bin/python3.14; do
+    if [ -x "$p" ]; then printf '%s' "$p"; return 0; fi
+  done
+  p=$(command -v python3.14 2>/dev/null || true)
+  if [ -n "$p" ] && [ -x "$p" ]; then printf '%s' "$p"; return 0; fi
+  printf '%s' /usr/bin/python3
+}
+PY="$(resolve_python)"
+
 find_supctl() {
   local p
   p=$(ls "$HOME/.local/share/uv/python"/*/bin/supervisorctl 2>/dev/null | head -1 || true)
@@ -82,7 +96,7 @@ cd "$APP_DIR" || { echo "[watchdog $(stamp)] 运行目录不存在: $APP_DIR" >>
 
 # 双 fork + setsid 守护化：直接 nohup 起的进程会随启动它的会话一起被回收
 # （agent/CI 会话尤其明显），守护化后进程脱离会话领导，才能长期存活。
-UL_APP_DIR="$APP_DIR" UL_BACKEND="${UL_BACKEND:-mysql}" /usr/bin/python3 - <<'PY'
+UL_APP_DIR="$APP_DIR" UL_BACKEND="${UL_BACKEND:-mysql}" UL_PYTHON="$PY" "$PY" - <<'PY'
 import os
 
 app_dir = os.environ.get("UL_APP_DIR", os.path.expanduser("~/myapp/utilitylog"))
@@ -111,7 +125,8 @@ with open(pidfile, "w") as f:
 os.chdir(app_dir)
 os.environ["UL_APP_DIR"] = app_dir
 os.environ.setdefault("UL_BACKEND", "mysql")
-os.execv("/usr/bin/python3", ["/usr/bin/python3", "auth_server.py"])
+py = os.environ.get("UL_PYTHON") or "/usr/bin/python3"
+os.execv(py, [py, "auth_server.py"])
 PY
 
 # 给进程一点时间绑定端口，再确认一次

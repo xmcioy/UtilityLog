@@ -1,6 +1,6 @@
 -- ============================================================
 -- UtilityLog 数据库 Schema（MySQL）
--- 版本: 0.4.0
+-- 版本: 0.6.0
 -- 说明:
 --   - 与 db/schema.sql（SQLite 版）结构一致，方言为 MySQL 8 / MariaDB 兼容
 --   - 建库与授权由部署步骤完成（utilitylog 库 + 专用低权限用户），本文件仅建表
@@ -43,7 +43,10 @@ CREATE TABLE IF NOT EXISTS bills_water (
     sewage_unit_price DOUBLE,                       -- 污水单价（元/m³）
     water_fee         DOUBLE,                       -- 水费金额（元）
     sewage_fee        DOUBLE,                       -- 污水处理费金额（元）
-    amount            DOUBLE,                       -- 费用合计（元）= water_fee + sewage_fee
+    base_amount       DOUBLE,                       -- 基础费（元）：第一档/未加价部分
+    surcharge_amount  DOUBLE,                       -- 阶梯加价合计（元）= Σ bill_tiers.surcharge_amount
+    billing_mode      VARCHAR(16),                  -- flat / base / surcharge
+    amount            DOUBLE,                       -- 费用合计（元）= base_amount + surcharge_amount
     bill_date         VARCHAR(16),                  -- 账单日期 YYYY-MM-DD
     image             VARCHAR(512),                 -- 截图相对路径
     note              TEXT,
@@ -78,7 +81,10 @@ CREATE TABLE IF NOT EXISTS bills_electric (
     peak_price          DOUBLE,
     valley_usage        DOUBLE,
     valley_price        DOUBLE,
-    amount              DOUBLE,                     -- 费用合计（元）
+    base_amount         DOUBLE,                     -- 基础电费（元，未含阶梯加价）
+    surcharge_amount    DOUBLE,                     -- 阶梯加价合计（元）= Σ bill_tiers.surcharge_amount
+    billing_mode        VARCHAR(16),                -- flat / base / surcharge
+    amount              DOUBLE,                     -- 费用合计（元）= base_amount + surcharge_amount
     bill_date           VARCHAR(16),
     image               VARCHAR(512),
     note                TEXT,
@@ -104,7 +110,10 @@ CREATE TABLE IF NOT EXISTS bills_gas (
     prev_reading   DOUBLE,
     cur_reading    DOUBLE,
     unit_price     DOUBLE,                          -- 单价（元/m³）
-    amount         DOUBLE,                          -- 费用（元）
+    base_amount    DOUBLE,                          -- 基础费（元，未含阶梯加价）
+    surcharge_amount DOUBLE,                        -- 阶梯加价合计（元）= Σ bill_tiers.surcharge_amount
+    billing_mode   VARCHAR(16),                     -- flat / base / surcharge
+    amount         DOUBLE,                          -- 费用合计（元）= base_amount + surcharge_amount
     bill_date      VARCHAR(16),
     image          VARCHAR(512),
     note           TEXT,
@@ -115,6 +124,37 @@ CREATE TABLE IF NOT EXISTS bills_gas (
     created_at     DATETIME NOT NULL DEFAULT NOW(),
     PRIMARY KEY (id),
     UNIQUE KEY uq_bills_gas_family_month (family_id, bill_month)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ------------------------------------------------------------
+-- 阶梯分档明细子表（0.6.0）
+--
+-- 语义同 db/schema.sql：bill_type + bill_id 定位账单，tier_no 档序号；
+--   amount = base_amount + surcharge_amount
+--   surcharge_amount = Σ bill_tiers.surcharge_amount
+--   unit_price/peak_price/valley_price 为本档“含加价后的执行单价”，
+--   surcharge_unit 为“加价单价”，两者不可混淆。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS bill_tiers (
+    id               BIGINT NOT NULL AUTO_INCREMENT,
+    bill_type        VARCHAR(16) NOT NULL,          -- water / electric / gas
+    bill_id          BIGINT NOT NULL,               -- bills_* 表 id
+    tier_no          INT NOT NULL,                  -- 档序号 1/2/3
+    tier_name        VARCHAR(32),                   -- 第一档 / 第二档 / 第三档
+    `usage`          DOUBLE,                        -- 本档用量
+    peak_usage       DOUBLE,                        -- 本档峰用量（电）
+    valley_usage     DOUBLE,                        -- 本档谷用量（电）
+    unit_price       DOUBLE,                        -- 本档执行单价（含加价）
+    peak_price       DOUBLE,                        -- 本档执行峰价（含加价）
+    valley_price     DOUBLE,                        -- 本档执行谷价（含加价）
+    surcharge_unit   DOUBLE,                        -- 本档加价单价
+    surcharge_amount DOUBLE,                        -- 本档加价金额（元）
+    amount           DOUBLE,                        -- 本档金额（元）
+    source           VARCHAR(16) DEFAULT 'bill',    -- bill / estimate
+    created_at       DATETIME NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (id),
+    UNIQUE KEY uq_bill_tiers_bill_tier (bill_type, bill_id, tier_no),
+    KEY idx_bill_tiers_bill (bill_type, bill_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ============================================================

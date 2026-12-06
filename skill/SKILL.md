@@ -98,7 +98,7 @@
 
 ```json
 {"mcpServers": {"utilitylog": {
-  "command": "/usr/bin/python3",
+  "command": "{{PYTHON_314}}",
   "args": ["{{APP_DIR}}/scripts/mcp_server.py"],
   "env": {"UL_APP_DIR": "{{APP_DIR}}", "UL_BACKEND": "mysql", "UL_USER": "{{USER}}"}}}}
 ```
